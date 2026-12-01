@@ -1,7 +1,7 @@
 {
   description = "automations-rex: your OpenCode automations as a Rex pane";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs = {
     self,
@@ -26,7 +26,7 @@
 
     devShells = forAll (pkgs: {
       default = pkgs.mkShell {
-        packages = with pkgs; [cargo rustc clippy rustfmt rust-analyzer charm-freeze];
+        packages = with pkgs; [cargo rustc clippy rustfmt rust-analyzer];
       };
     });
   };
