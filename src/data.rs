@@ -1,0 +1,552 @@
+//! What OpenCode knows about automations, read through `opencode api`, and how to say it.
+
+use anyhow::{bail, Context, Result};
+use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Automation {
+    pub id: String,
+    pub name: String,
+    #[serde(default, rename = "sessionID")]
+    pub session_id: Option<String>,
+    pub directory: String,
+    pub trigger: Value,
+    #[serde(default)]
+    pub tz: String,
+    pub action: Value,
+    #[serde(default)]
+    pub expires: Option<f64>,
+    pub status: String,
+    #[serde(default)]
+    pub next_due_at: Option<f64>,
+    #[serde(default)]
+    pub run_count: u64,
+    #[serde(default)]
+    pub last_run_at: Option<f64>,
+    #[serde(default)]
+    pub last_outcome: Option<String>,
+    #[serde(default)]
+    pub last_output: Option<String>,
+    #[serde(default)]
+    pub state: Option<Value>,
+    pub time: Times,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Times {
+    pub created: f64,
+    pub updated: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Failing,
+    Active,
+    Paused,
+    Done,
+}
+
+impl Automation {
+    pub fn failed(&self) -> bool {
+        self.last_outcome.as_deref() == Some("failed")
+    }
+
+    pub fn health(&self) -> Health {
+        match self.status.as_str() {
+            "paused" => Health::Paused,
+            "done" => Health::Done,
+            _ if self.failed() => Health::Failing,
+            _ => Health::Active,
+        }
+    }
+
+    pub fn kind(&self) -> &str {
+        self.action.get("type").and_then(Value::as_str).unwrap_or("?")
+    }
+
+    /// The code, prompt or command it runs.
+    pub fn body(&self) -> String {
+        let key = match self.kind() {
+            "code" => "code",
+            "prompt" => "prompt",
+            "shell" => "command",
+            _ => return serde_json::to_string_pretty(&self.action).unwrap_or_default(),
+        };
+        self.action.get(key).and_then(Value::as_str).unwrap_or("").trim_matches('\n').to_string()
+    }
+
+    pub fn args(&self) -> Option<&Value> {
+        self.action.get("args").filter(|v| !v.is_null())
+    }
+
+    /// Where a prompt goes: a session, or a fresh subagent.
+    pub fn target(&self) -> Option<String> {
+        let to = self.action.get("to")?;
+        if let Some(s) = to.get("session").and_then(Value::as_str) {
+            return Some(format!("session {s}"));
+        }
+        to.get("subagent").and_then(Value::as_str).map(|s| format!("a new {s} subagent"))
+    }
+
+    pub fn when(&self) -> String {
+        trigger_text(&self.trigger)
+    }
+
+    pub fn tz(&self) -> &str {
+        self.trigger.get("tz").and_then(Value::as_str).unwrap_or(&self.tz)
+    }
+
+    pub fn project(&self) -> String {
+        std::path::Path::new(&self.directory).file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| self.directory.clone())
+    }
+
+    pub fn short_dir(&self) -> String {
+        tilde(&self.directory)
+    }
+}
+
+pub fn tilde(p: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(h) if !h.is_empty() && p.starts_with(&h) => format!("~{}", &p[h.len()..]),
+        _ => p.to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelRef {
+    pub provider: String,
+    pub id: String,
+    pub variant: Option<String>,
+}
+
+impl ModelRef {
+    /// provider/model#variant, as OpenCode writes it.
+    pub fn parse(s: &str) -> Option<ModelRef> {
+        let (provider, rest) = s.split_once('/')?;
+        let (id, variant) = match rest.split_once('#') {
+            Some((m, v)) => (m, Some(v.to_string())),
+            None => (rest, None),
+        };
+        (!provider.is_empty() && !id.is_empty()).then(|| ModelRef { provider: provider.into(), id: id.into(), variant })
+    }
+
+    fn json(&self) -> Value {
+        let mut v = json!({ "providerID": self.provider, "id": self.id });
+        if let Some(x) = &self.variant {
+            v["variant"] = json!(x);
+        }
+        v
+    }
+
+    pub fn label(&self) -> String {
+        let mut s = self.id.clone();
+        if let Some(c) = s.get_mut(0..1) {
+            c.make_ascii_uppercase();
+        }
+        s
+    }
+}
+
+#[derive(Clone)]
+pub struct Api {
+    pub opencode: String,
+    pub model: ModelRef,
+}
+
+fn valid_id(prefix: &str, id: &str) -> Result<()> {
+    if id.starts_with(prefix) && id.len() > prefix.len() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        Ok(())
+    } else {
+        bail!("not an id: {id}")
+    }
+}
+
+impl Api {
+    fn call(&self, args: &[&str]) -> Result<String> {
+        let out = Command::new(&self.opencode)
+            .arg("api")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("couldn't run {}", self.opencode))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        if !out.status.success() {
+            let msg = stdout
+                .lines()
+                .find_map(|l| serde_json::from_str::<Value>(l).ok().and_then(|v| v.get("message").and_then(Value::as_str).map(String::from)))
+                .or_else(|| String::from_utf8_lossy(&out.stderr).lines().find(|l| !l.trim().is_empty()).map(String::from))
+                .or_else(|| stdout.lines().find(|l| l.starts_with("HTTP ")).map(String::from))
+                .unwrap_or_else(|| format!("opencode api exited with {}", out.status));
+            bail!(msg)
+        }
+        Ok(stdout)
+    }
+
+    fn data<T: for<'de> Deserialize<'de>>(&self, args: &[&str]) -> Result<T> {
+        #[derive(Deserialize)]
+        struct R<T> {
+            data: T,
+        }
+        let s = self.call(args)?;
+        Ok(serde_json::from_str::<R<T>>(&s).context("OpenCode answered with something unexpected")?.data)
+    }
+
+    pub fn list(&self) -> Result<Vec<Automation>> {
+        self.data(&["GET", "/api/experimental/automation"])
+    }
+
+    pub fn get(&self, id: &str) -> Result<Automation> {
+        valid_id("aut_", id)?;
+        self.data(&["GET", &format!("/api/experimental/automation/{id}")])
+    }
+
+    pub fn pause(&self, id: &str) -> Result<()> {
+        valid_id("aut_", id)?;
+        self.call(&["POST", &format!("/api/experimental/automation/{id}/pause")]).map(|_| ())
+    }
+
+    pub fn resume(&self, id: &str) -> Result<()> {
+        valid_id("aut_", id)?;
+        self.call(&["POST", &format!("/api/experimental/automation/{id}/resume")]).map(|_| ())
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        valid_id("aut_", id)?;
+        self.call(&["DELETE", &format!("/api/experimental/automation/{id}")]).map(|_| ())
+    }
+
+    pub fn session_title(&self, id: &str) -> Result<String> {
+        valid_id("ses_", id)?;
+        let v: Value = self.data(&["GET", &format!("/api/session/{id}")])?;
+        Ok(v.get("title").and_then(Value::as_str).unwrap_or("").to_string())
+    }
+
+    /// One stateless generation, no session.
+    pub fn generate(&self, prompt: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct T {
+            text: String,
+        }
+        let body = json!({ "prompt": prompt, "model": self.model.json() }).to_string();
+        let t: T = self.data(&["POST", "/api/experimental/generate/text", "-d", &body])?;
+        Ok(t.text.trim().to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Saying when.
+
+const DAY: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+fn nums(s: &str) -> Option<Vec<u32>> {
+    s.split(',').map(|x| x.parse().ok()).collect()
+}
+
+fn ord(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
+}
+
+fn dow_text(d: &str) -> Option<String> {
+    Some(match d.to_ascii_uppercase().as_str() {
+        "1-5" | "MON-FRI" => "Weekdays".into(),
+        "0,6" | "6,0" | "6,7" | "6-7" | "SAT,SUN" => "Weekends".into(),
+        _ => {
+            let n = nums(d)?;
+            if n.len() == 1 {
+                format!("{}s", DAY[(n[0] % 7) as usize])
+            } else {
+                n.iter().map(|x| &DAY[(*x % 7) as usize][..3]).collect::<Vec<_>>().join(", ")
+            }
+        }
+    })
+}
+
+/// A cron line in words, when it is one of the common shapes.
+pub fn cron_text(expr: &str) -> Option<String> {
+    let f: Vec<&str> = expr.split_whitespace().collect();
+    if f.len() != 5 || f[3] != "*" {
+        return None;
+    }
+    let (mi, ho, dom, dow) = (f[0], f[1], f[2], f[4]);
+    let any_day = dom == "*" && dow == "*";
+    if let Some(n) = mi.strip_prefix("*/") {
+        if ho == "*" && any_day {
+            return Some(format!("Every {n} min"));
+        }
+    }
+    if ho == "*" && any_day {
+        if let Some(m) = nums(mi).filter(|m| m.len() == 1) {
+            return Some(format!("Hourly at :{:02}", m[0]));
+        }
+    }
+    if let Some(n) = ho.strip_prefix("*/") {
+        if let Some(m) = nums(mi).filter(|m| m.len() == 1 && any_day) {
+            return Some(format!("Every {n}h at :{:02}", m[0]));
+        }
+    }
+    let (ms, hs) = (nums(mi)?, nums(ho)?);
+    if ms.len() * hs.len() > 4 {
+        return None;
+    }
+    let mut times = vec![];
+    for h in &hs {
+        for m in &ms {
+            times.push(format!("{h:02}:{m:02}"));
+        }
+    }
+    let days = match (dom, dow) {
+        ("*", "*") => "Daily".to_string(),
+        ("*", d) => dow_text(d)?,
+        (d, "*") => format!("Monthly, {}", nums(d)?.into_iter().map(ord).collect::<Vec<_>>().join(", ")),
+        _ => return None,
+    };
+    Some(format!("{days} {}", times.join(", ")))
+}
+
+pub fn trigger_text(t: &Value) -> String {
+    let s = |k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+    match t.get("type").and_then(Value::as_str) {
+        Some("cron") => {
+            let c = s("cron");
+            cron_text(&c).unwrap_or_else(|| format!("cron {c}"))
+        }
+        Some("every") => format!("Every {}", s("every")),
+        Some("at") => {
+            let at = s("at");
+            match NaiveDateTime::parse_from_str(&at, "%Y-%m-%dT%H:%M") {
+                Ok(d) => format!("Once, {}", d.format("%-d %b %Y %H:%M")),
+                Err(_) => format!("Once, {at}"),
+            }
+        }
+        Some("event") => format!("On {} {}", s("server"), s("event")),
+        _ => t.to_string(),
+    }
+}
+
+pub fn now_ms() -> f64 {
+    Local::now().timestamp_millis() as f64
+}
+
+/// "in 3h 12m", "2d ago".
+pub fn rel(ms: f64, now: f64) -> String {
+    let d = ((ms - now) / 1000.0).round() as i64;
+    let s = d.unsigned_abs();
+    if s < 30 {
+        return "now".into();
+    }
+    let txt = if s < 3600 {
+        format!("{}m", (s + 30) / 60)
+    } else if s < 86400 {
+        let (h, m) = (s / 3600, (s % 3600) / 60);
+        if h < 10 && m > 0 {
+            format!("{h}h {m}m")
+        } else {
+            format!("{h}h")
+        }
+    } else {
+        let (dd, h) = (s / 86400, (s % 86400) / 3600);
+        if dd < 3 && h > 0 {
+            format!("{dd}d {h}h")
+        } else {
+            format!("{dd}d")
+        }
+    };
+    if d >= 0 {
+        format!("in {txt}")
+    } else {
+        format!("{txt} ago")
+    }
+}
+
+/// "today 18:00", "Fri 22:24", "2 Jan 2027 10:00".
+pub fn abs(ms: f64) -> String {
+    let Some(t) = Local.timestamp_millis_opt(ms as i64).single() else { return "?".into() };
+    let now = Local::now();
+    let days = (t.date_naive() - now.date_naive()).num_days();
+    let hm = t.format("%H:%M");
+    match days {
+        0 => format!("today {hm}"),
+        1 => format!("tomorrow {hm}"),
+        -1 => format!("yesterday {hm}"),
+        d if d.abs() <= 6 => format!("{} {hm}", t.format("%a")),
+        _ if t.year() == now.year() => format!("{} {hm}", t.format("%-d %b")),
+        _ => format!("{} {hm}", t.format("%-d %b %Y")),
+    }
+}
+
+pub fn date(ms: f64) -> String {
+    Local.timestamp_millis_opt(ms as i64).single().map(|t| t.format("%-d %b %Y").to_string()).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Summaries: what is asked, and what is kept.
+
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(n).collect();
+    out.push_str(" […]");
+    out
+}
+
+pub fn explain_prompt(a: &Automation, now: f64) -> String {
+    let mut p = String::from(
+        "You explain one scheduled OpenCode automation to its owner, for a small terminal dashboard.\n\n\
+         Write 2 to 4 short sentences of plain text. No markdown, no headings, no lists. Say what it does, \
+         when, and what it reads, changes or sends (files, notifications, pull requests, messages). Speak \
+         from the owner's side (\"It checks…\", \"It pings your phone…\"). If it can change things outside \
+         this machine or acts without review (push, merge, send, delete, buy), end with one line that \
+         starts with \"Watch:\" and names that. If the last output or state points to a problem, say so.\n\n",
+    );
+    p += &format!("Name: {}\nStatus: {}\nSchedule: {} ({})\n", a.name, a.status, a.when(), a.tz());
+    if let Some(n) = a.next_due_at {
+        p += &format!("Next run: {} ({})\n", abs(n), rel(n, now));
+    }
+    if let Some(l) = a.last_run_at {
+        p += &format!("Last run: {} ({}), outcome {}\n", abs(l), rel(l, now), a.last_outcome.as_deref().unwrap_or("?"));
+    }
+    p += &format!("Runs so far: {}\nWorking directory: {}\nAction type: {}\n", a.run_count, a.short_dir(), a.kind());
+    if let Some(t) = a.target() {
+        p += &format!("Prompt goes to: {t}\n");
+    }
+    p += &format!("\n--- {} ---\n{}\n", a.kind(), clip(&a.body(), 8000));
+    if let Some(args) = a.args() {
+        p += &format!("\n--- args ---\n{}\n", clip(&args.to_string(), 1500));
+    }
+    if let Some(o) = a.last_output.as_deref().filter(|s| !s.is_empty()) {
+        p += &format!("\n--- last output ---\n{}\n", clip(o, 1500));
+    }
+    if let Some(s) = &a.state {
+        p += &format!("\n--- saved state ---\n{}\n", clip(&s.to_string(), 1500));
+    }
+    p
+}
+
+pub fn brief_prompt(all: &[Automation], now: f64) -> String {
+    let mut p = format!(
+        "You brief the owner on their scheduled OpenCode automations, for a small terminal dashboard. \
+         It is {} now.\n\n\
+         Write at most 5 short lines of plain text, each starting with \"• \". No markdown, no headings. \
+         Cover what runs in the next 24 hours, anything failing or paused that deserves a look, and \
+         anything that seems redundant, risky or misconfigured. Use names and times. Leave out what is \
+         uneventful.\n\nAutomations:\n",
+        Local::now().format("%A %-d %b %Y %H:%M")
+    );
+    for (i, a) in all.iter().enumerate() {
+        let next = a.next_due_at.map(|n| format!("{} ({})", abs(n), rel(n, now))).unwrap_or_else(|| "none".into());
+        let last = a.last_run_at.map(|l| format!("{} {}", a.last_outcome.as_deref().unwrap_or("?"), rel(l, now))).unwrap_or_else(|| "never ran".into());
+        let body: String = a.body().split_whitespace().collect::<Vec<_>>().join(" ");
+        p += &format!(
+            "{}. {} | {} | {} | next {} | last {} | {} runs | {} | {}: {}\n",
+            i + 1,
+            a.name,
+            a.status,
+            a.when(),
+            next,
+            last,
+            a.run_count,
+            a.project(),
+            a.kind(),
+            clip(&body, 300)
+        );
+    }
+    p
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Note {
+    pub text: String,
+    /// When it was written, epoch ms.
+    pub at: f64,
+    pub model: String,
+    /// The automation's `time.updated` it describes; 0 for the briefing.
+    pub version: f64,
+}
+
+/// Summaries kept between runs, readable only by you.
+pub struct Notes {
+    path: PathBuf,
+    pub map: HashMap<String, Note>,
+}
+
+pub const BRIEF: &str = "__brief";
+
+impl Notes {
+    pub fn load() -> Notes {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let dir = if cfg!(target_os = "macos") {
+            PathBuf::from(&home).join("Library/Caches/automations-rex")
+        } else {
+            std::env::var("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(&home).join(".cache")).join("automations-rex")
+        };
+        let path = dir.join("summaries.json");
+        let map = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        Notes { path, map }
+    }
+
+    pub fn put(&mut self, key: &str, note: Note) {
+        self.map.insert(key.to_string(), note);
+        let _ = self.save();
+    }
+
+    fn save(&self) -> Result<()> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let dir = self.path.parent().context("no cache dir")?;
+        std::fs::create_dir_all(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        let tmp = self.path.with_extension("tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+            f.write_all(serde_json::to_string(&self.map)?.as_bytes())?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cron_words() {
+        assert_eq!(cron_text("0 18 * * *").unwrap(), "Daily 18:00");
+        assert_eq!(cron_text("0 9,18 * * *").unwrap(), "Daily 09:00, 18:00");
+        assert_eq!(cron_text("24 22 * * 5").unwrap(), "Fridays 22:24");
+        assert_eq!(cron_text("23 10 3 * *").unwrap(), "Monthly, 3rd 10:23");
+        assert_eq!(cron_text("0 19 * * 0").unwrap(), "Sundays 19:00");
+        assert_eq!(cron_text("0 9 * * 1-5").unwrap(), "Weekdays 09:00");
+        assert_eq!(cron_text("*/15 * * * *").unwrap(), "Every 15 min");
+        assert_eq!(cron_text("5 * * * *").unwrap(), "Hourly at :05");
+        assert!(cron_text("0 0 1 1 *").is_none());
+    }
+
+    #[test]
+    fn relative() {
+        assert_eq!(rel(3_600_000.0 * 2.0 + 60_000.0 * 18.0, 0.0), "in 2h 18m");
+        assert_eq!(rel(-86_400_000.0 * 2.0, 0.0), "2d ago");
+        assert_eq!(rel(10_000.0, 0.0), "now");
+    }
+
+    #[test]
+    fn model_ref() {
+        let m = ModelRef::parse("claude-agent/haiku#low").unwrap();
+        assert_eq!((m.provider.as_str(), m.id.as_str(), m.variant.as_deref()), ("claude-agent", "haiku", Some("low")));
+        assert!(ModelRef::parse("haiku").is_none());
+    }
+}
