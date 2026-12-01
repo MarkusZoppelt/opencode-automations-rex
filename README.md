@@ -1,41 +1,54 @@
 # automations-rex
 
-Your OpenCode automations as a [Rex](https://www.superlogical.com/rex) pane: a dashboard of what
-runs next and what needs a look, every automation in full, and short summaries written on demand
-by a cheap model.
+Your OpenCode automations, at home in [Rex](https://www.superlogical.com/rex): a dashboard pane
+that draws, a group of actions in Rex's command palette, native notifications, and short
+summaries written on demand by a cheap model.
 
-![The overview: counts, the next runs, what needs a look, and an AI briefing](docs/overview.png)
+![A wide pane: the next run, the next day and week drawn as timelines, and what needs a look](docs/wide.png)
 
-![Every automation by project, and one in full with its summary, schedule and code](docs/automations.png)
+![Every automation by project, and one in full with its summary, its week and its code](docs/automations.png)
 
 <p>
-  <img src="docs/detail.png" width="49%" alt="One automation in a narrow pane, with its buttons and a summary that flags what to watch">
-  <img src="docs/glance.png" width="49%" alt="Glance: a floating quick look over the current window">
+  <img src="docs/narrow.png" width="38%" alt="A narrow pane: the same dashboard, stacked">
+  <img src="docs/light.png" width="60%" alt="The light theme, with a failing automation open">
 </p>
 
 The screenshots use `--demo`: made-up automations, nothing from a real setup.
 
-- **Overview.** Counts, the next runs, what failed or is paused, what ran in the last two days,
-  your projects, and an **AI briefing**: one click and the model reads every automation and
-  writes a few lines on what's coming and what deserves a look.
-- **Automations.** Every automation by project, soonest first, with filters and search. Select
-  one for everything OpenCode's API has on it: schedule, next and last run, outcome, session,
-  where its prompt goes, the code, prompt or command it runs, its args, last output and saved
-  state. Buttons (and keys) pause or resume it, **Explain** it, open its session in a new Rex
-  tab, copy its ID, or delete it after you confirm.
-- **In Rex.** `rex/automations.lua` adds an **Automations** group to the command palette, with
-  Rex's own picker for choosing an automation. The pane uses your terminal theme, reports its
-  state through the program status protocol (OSC 7501): the next run on the tab, failing
-  automations as errors, and automations that ran while you weren't looking as done until you
-  select them. It also reports how to start it again (OSC 7577), and the Lua module trusts
-  exactly this binary, so Rex brings the dashboard back after a restart.
+## What Rex shows that a terminal can't
+
+- **Drawings in the pane.** Rex speaks the Kitty graphics protocol, so the parts worth seeing are
+  pixels, not block characters: the next run and the counts in Inter, a timeline of every
+  automation's runs over the next day or week (with the last run, and what failed), and each
+  automation's name and state. The rest stays terminal text you can select and scroll. The pane
+  sets its own colours, light or dark as macOS is, so the text and the drawings match.
+- **The command palette.** `rex/automations.lua` adds an **Automations** group, built from Rex's
+  own pickers and text fields, so it works from any Rex app, the iPhone one included:
+  - *Manage…* picks an automation, then what to do with it: show, explain, pause or resume,
+    open its session in a new tab, or delete it after you confirm.
+  - *New Automation…* asks for a name, when (presets, or a cron line, `every 2 hours`,
+    `in 20 minutes`, `2027-01-02T10:00`), which folder, which session (or a new one), and the
+    prompt, then shows what it will create.
+  - *Explain Automation…* and *Brief Me* show the model's summary right in the palette.
+  - *Pause or Resume…* ticks the automations that should run, all at once.
+  - *Glance* floats the dashboard over the window; Esc closes it.
+- **Notifications.** When an automation runs or fails while the dashboard is open, Rex shows a
+  desktop notification (turn on *Settings › Notifications › Terminal notifications* in Rex).
+- **Status on the tab.** The pane reports through the program status protocol (OSC 7501): the
+  next run on the tab, failing automations as errors, and runs you haven't looked at as done
+  until you select them.
+- **Coming back.** It reports how to start it again (OSC 7577), and the Lua module trusts exactly
+  this binary, so Rex brings the dashboard back after a restart.
+
+It adapts to the pane: two columns on a wide one, the list and the details side by side from
+100 columns, everything stacked in a narrow split.
 
 All data comes from the running OpenCode service through `opencode api`, so the service's own
 login is used and nothing here stores a password. Summaries go through OpenCode's stateless
 `generate/text` endpoint, so no session is created. They are kept in
-`~/Library/Caches/automations-rex/summaries.json` (mode 600) until you ask again; a summary
-written before the automation last changed is marked as such. The palette talks to the running
-pane over a Unix socket (mode 0600) in `$XDG_RUNTIME_DIR` or `$TMPDIR`.
+`~/Library/Caches/automations-rex/summaries.json` (mode 600); a summary written before the
+automation last changed is marked as such. The palette talks to the running pane over a Unix
+socket (mode 0600) in `$XDG_RUNTIME_DIR` or `$TMPDIR`.
 
 ## Use
 
@@ -45,14 +58,13 @@ nix develop -c cargo build --release
 ```
 
 `--model provider/model#variant` picks the model for summaries; the default is
-`claude-agent/haiku#low`. `--demo` shows made-up automations and summaries and never talks to
-OpenCode, to try it out. `--page list`, `--select ID`, `--explain`, `--brief` and `--glance` set
-where it starts.
+`claude-agent/haiku#low`. `--dark` or `--light` fix the theme, `--no-pixels` keeps to text,
+`--no-notify` stays quiet. `--demo` shows made-up automations and never talks to OpenCode.
 
 Keys: `tab` or `1`/`2` switch pages, `↑↓`/`jk` select, `enter` open (in a narrow pane), `p` pause
 or resume, `s` explain, `o` open its session, `c` copy its ID, `x` delete, `f` filter, `/` search,
-`J`/`K` scroll the details, `b` brief me, `r` refresh, `q` quit. Everything is clickable too.
-It refreshes every ten seconds on its own.
+`J`/`K` scroll the details, `w` day or week, `b` brief me, `r` refresh, `q` quit. Everything is
+clickable too. It refreshes every ten seconds on its own.
 
 In `~/.config/rex/init.lua`:
 
@@ -62,36 +74,33 @@ require("automations").setup{
   bin      = "/path/to/automations-rex/target/release/automations-rex",
   opencode = "~/.nix-profile/bin/opencode2",   -- if Rex's PATH doesn't have it
   model    = "claude-agent/haiku#low",         -- optional
+  theme    = "auto",                           -- optional: "auto", "dark" or "light"
   key      = "cmd+shift+a",                    -- optional, opens the dashboard
 }
 ```
 
 Then `rex config reload`. The actions also run from a shell: `rex do automations_open`,
-`rex do automations_explain id=aut_…`, `rex do automations_brief`, `rex do automations_glance`.
+`rex do automations_manage id=aut_…`, `rex do automations_new`, `rex do automations_brief`.
 
-The running pane takes commands too: `automations-rex send select ID`, `send explain ID`,
-`send brief`, `send page list`, `send filter paused`, `send refresh`. `automations-rex summary`
-prints what the palette lists, and `automations-rex toggle ID` pauses or resumes one.
+The binary does the palette's work and can be scripted the same way: `automations-rex summary`,
+`explain ID`, `brief`, `sessions`, `schedule TEXT`, `pause|resume|toggle ID`, `delete ID`, and
+`create`, which reads `{name, directory, schedule, prompt, session?}` as JSON on standard input.
+The running pane takes `automations-rex send select ID`, `send explain ID`, `send brief`,
+`send page list`, `send filter paused`, `send refresh`.
 
 ## Checking a screen
 
-`--snap` draws one frame from live data and prints it as text, `--ansi` adds colour:
+`--snap` draws one frame from live data and prints it as text, `--ansi` adds colour, and
+`--png FILE` draws it the way Rex shows it, drawings included, in a window:
 
 ```sh
-automations-rex --snap --size 140x50 --select aut_…
+automations-rex --demo --snap --png docs/wide.png --size 200x40
+automations-rex --demo --snap --png docs/automations.png --size 150x46 --select aut_demo02releasewatch
+automations-rex --demo --snap --png docs/narrow.png --size 56x58
+automations-rex --demo --snap --png docs/light.png --light --size 110x36 --select aut_demo03linkcheck --page list
 ```
 
-The screenshots are demo frames rendered with [freeze](https://github.com/charmbracelet/freeze),
-which is in the dev shell:
+`--cell WxH` sets the cell size in pixels (14x28 by default). The grid is drawn with the system's
+monospace font.
 
-```sh
-for shot in "overview --size 112x46" \
-            "automations --size 150x46 --select aut_demo02releasewatch" \
-            "detail --size 90x44 --select aut_demo05janitor" \
-            "glance --glance --size 84x31"; do
-  set -- $shot; name=$1; shift
-  freeze --execute "$PWD/target/release/automations-rex --demo --snap --ansi $*" -o docs/$name.png \
-    --window --padding 24,28 --margin 0 --border.radius 10 --font.size 14 --line-height 1.25
-  sips -Z 1800 docs/$name.png   # macOS; any resize will do
-done
-```
+Inter, in `assets/fonts`, is under the SIL Open Font License.
