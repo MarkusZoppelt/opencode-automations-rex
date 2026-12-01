@@ -1,7 +1,10 @@
 //! Drawing. Colours come from the terminal's own palette, so the pane wears Rex's theme.
 
 use crate::app::{App, Button, Filter, Hit, Page};
+use crate::art::{self, Hero, Lane, Span as TSpan};
 use crate::data::{self, Automation, Health, BRIEF};
+use crate::gfx::Gfx;
+use crate::sched;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -112,6 +115,8 @@ fn sanitize(t: &str) -> String {
 struct Doc {
     lines: Vec<Line<'static>>,
     hits: Vec<(usize, u16, u16, Hit)>,
+    /// Drawings: image key, first row, column, rows.
+    pics: Vec<(String, usize, u16, u16)>,
 }
 
 impl Doc {
@@ -120,6 +125,13 @@ impl Doc {
     }
     fn blank(&mut self) {
         self.lines.push(Line::default());
+    }
+    /// Room for a drawing, `rows` tall, at column `x`.
+    fn pic(&mut self, key: String, x: u16, rows: u16) {
+        self.pics.push((key, self.lines.len(), x, rows));
+        for _ in 0..rows {
+            self.blank();
+        }
     }
     /// One line of parts, some of them clickable, starting at column `x`.
     fn parts(&mut self, x: u16, parts: Vec<(Span<'static>, Option<Hit>)>) {
@@ -180,12 +192,21 @@ impl Doc {
 }
 
 /// Draws a doc into `area`, scrolled by `off`, and records its clickable spots.
-fn render_doc(f: &mut Frame, hits: &mut Vec<(Rect, Hit)>, doc: &Doc, area: Rect, off: &mut usize) {
+fn render_doc(f: &mut Frame, hits: &mut Vec<(Rect, Hit)>, gfx: Option<&mut Gfx>, doc: &Doc, area: Rect, off: &mut usize) {
     let h = area.height as usize;
     let max = doc.lines.len().saturating_sub(h);
     *off = (*off).min(max);
     for (i, line) in doc.lines.iter().skip(*off).take(h).enumerate() {
         f.render_widget(Paragraph::new(line.clone()), Rect { x: area.x, y: area.y + i as u16, width: area.width.saturating_sub(1), height: 1 });
+    }
+    if let Some(g) = gfx {
+        for (key, top, x, rows) in &doc.pics {
+            let bottom = top + *rows as usize;
+            let (v0, v1) = ((*top).max(*off), bottom.min(*off + h));
+            if v0 < v1 {
+                g.want.push((key.clone(), (area.x + x, area.y + (v0 - *off) as u16, (v0 - top) as u16, (v1 - v0) as u16)));
+            }
+        }
     }
     for (row, x0, x1, hit) in &doc.hits {
         if *row >= *off && *row < *off + h {
@@ -239,6 +260,15 @@ fn button(label: &str, danger: bool) -> Span<'static> {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
+    let mut gfx = app.gfx.take();
+    if let Some(g) = gfx.as_mut() {
+        g.frame_start();
+    }
+    draw_with(f, app, gfx.as_mut());
+    app.gfx = gfx;
+}
+
+fn draw_with(f: &mut Frame, app: &mut App, mut gfx: Option<&mut Gfx>) {
     let area = f.area();
     let now = data::now_ms();
     app.hits.clear();
@@ -255,7 +285,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if app.loading && !app.loaded {
         Line::from(vec![s(format!("{spin} "), fg(ACCENT)), s("Loading", dim())])
     } else {
-        let t = app.fetched_at.map(|t| chrono::Local::now().timestamp_millis() as f64 - t).unwrap_or(0.0);
+        let t = app.fetched_at.map(|t| now - t).unwrap_or(0.0);
         let when = if t < 15_000.0 { "just now".to_string() } else { data::rel(now - t, now) };
         Line::from(vec![if app.loading { s(format!("{spin} "), fg(ACCENT)) } else { s("● ", fg(OK)) }, s(format!("Live · {when}"), dim())])
     };
@@ -308,12 +338,24 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         };
         f.render_widget(Paragraph::new(Line::from(msg)), Rect { x: m, y: body.y + 1, width: body.width.saturating_sub(m), height: 1 });
     } else if app.glance || app.page == Page::Overview {
-        let doc = overview(app, body.width, m, now);
-        let mut off = app.over_off;
-        render_doc(f, &mut app.hits, &doc, body, &mut off);
-        app.over_off = off;
+        if body.width >= 140 && !app.glance {
+            // A wide pane: what's coming on the left, what happened and what to do on the right.
+            let lw = body.width * 56 / 100;
+            let left = Rect { width: lw, ..body };
+            let right = Rect { x: body.x + lw, width: body.width - lw, ..body };
+            let (top, rest) = overview_columns(app, gfx.as_deref_mut(), lw, body.width - lw, m, now);
+            let (mut a, mut b) = (app.over_off, app.over_off);
+            render_doc(f, &mut app.hits, gfx.as_deref_mut(), &top, left, &mut a);
+            render_doc(f, &mut app.hits, gfx, &rest, right, &mut b);
+            app.over_off = a.max(b);
+        } else {
+            let doc = overview(app, gfx.as_deref_mut(), body.width, m, now);
+            let mut off = app.over_off;
+            render_doc(f, &mut app.hits, gfx, &doc, body, &mut off);
+            app.over_off = off;
+        }
     } else {
-        list_page(f, app, body, m, now);
+        list_page(f, app, gfx, body, m, now);
     }
 
     // Footer.
@@ -324,16 +366,26 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if let Some((msg, _, bad)) = app.flash.as_ref().filter(|f| f.1.elapsed().as_secs() < 5) {
         Line::from(s(msg.clone(), if *bad { fg(BAD) } else { fg(ACCENT) }))
     } else {
-        let h = if app.glance {
-            "esc close · b brief me · r refresh"
+        let options: &[&str] = if app.glance {
+            &["esc close · b brief me · w day or week · r refresh", "esc close · b brief me", "esc close"]
         } else if app.page == Page::Overview {
-            "tab automations · click a row to open · b brief me · ↑↓ scroll · r refresh · q quit"
+            &[
+                "tab automations · click a row to open · b brief me · w day or week · ↑↓ scroll · r refresh · q quit",
+                "tab automations · b brief me · w day or week · q quit",
+                "tab list · b brief · q quit",
+            ]
         } else if !app.wide && app.detail_open {
-            "esc back · p pause/resume · s explain · o session · c copy id · x delete · J/K scroll"
+            &["esc back · p pause/resume · s explain · o session · c copy id · x delete · J/K scroll", "esc back · p pause · s explain · o session · x delete", "esc back · p · s · o · x"]
         } else {
-            "↑↓ select · enter open · p pause · s explain · o session · f filter · / search · x delete · tab overview · q quit"
+            &[
+                "↑↓ select · enter open · p pause · s explain · o session · f filter · / search · x delete · tab overview · q quit",
+                "↑↓ select · enter open · p pause · s explain · f filter · / search · q quit",
+                "↑↓ · enter · p · s · / · q",
+            ]
         };
-        Line::from(s(h, dim()))
+        let room = area.width.saturating_sub(m * 2) as usize;
+        let h = options.iter().find(|o| width(o) <= room).unwrap_or(options.last().unwrap());
+        Line::from(s(trunc(h, room), dim()))
     };
     f.render_widget(Paragraph::new(foot), Rect { x: m, y: area.height.saturating_sub(1), width: area.width.saturating_sub(m * 2), height: 1 });
 }
@@ -341,11 +393,160 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 // ---------------------------------------------------------------------------------------------
 // The dashboard.
 
-fn overview(app: &App, w: u16, m: u16, now: f64) -> Doc {
+/// The dashboard in two columns, each its own page.
+fn overview_columns(app: &App, gfx: Option<&mut Gfx>, lw: u16, rw: u16, m: u16, now: f64) -> (Doc, Doc) {
+    let mut top = Doc::default();
+    top.blank();
+    let inner = lw.saturating_sub(m * 2) as usize;
+    match gfx.filter(|g| g.m.is_some()) {
+        Some(g) => {
+            // Room for both: the day, then the week.
+            drawn_top(app, g, &mut top, inner as u16, m, now, false);
+            timeline_section(app, g, &mut top, inner as u16, m, now, false, false);
+            timeline_section(app, g, &mut top, inner as u16, m, now, true, false);
+        }
+        None => text_top(app, &mut top, inner, m, now),
+    }
+    let mut rest = Doc::default();
+    rest.blank();
+    let rest = look_and_rest(app, rest, rw.saturating_sub(m + 2) as usize, 1, now, SPIN[app.tick % SPIN.len()]);
+    (top, rest)
+}
+
+fn overview(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> Doc {
     let mut d = Doc::default();
-    let inner = (w.saturating_sub(m * 2 + 1) as usize).min(110);
+    let inner = w.saturating_sub(m * 2 + 1) as usize;
     let spin = SPIN[app.tick % SPIN.len()];
     d.blank();
+    let drawn = gfx.as_ref().is_some_and(|g| g.m.is_some()) && inner >= 36;
+    if drawn {
+        drawn_top(app, gfx.unwrap(), &mut d, inner as u16, m, now, true);
+    } else {
+        text_top(app, &mut d, inner, m, now);
+    }
+    look_and_rest(app, d, inner, m, now, spin)
+}
+
+/// The next run, the counts and the timeline, drawn.
+fn drawn_top(app: &App, g: &mut Gfx, d: &mut Doc, cols: u16, m: u16, now: f64, with_timeline: bool) {
+    let th = g.th;
+    let next = app.next_up();
+    let failing = app.count(Filter::Failing);
+    let counts: Vec<(String, &'static str, crate::gfx::Rgb, Option<Hit>)> = vec![
+        (app.count(Filter::Active).to_string(), "active", th.ok, Some(Hit::Chip(Filter::Active))),
+        (app.count(Filter::Paused).to_string(), "paused", th.warn, Some(Hit::Chip(Filter::Paused))),
+        (failing.to_string(), "failing", if failing > 0 { th.bad } else { th.muted }, Some(Hit::Chip(Filter::Failing))),
+        (app.ran_since(now - 86_400_000.0).to_string(), "ran in 24h", th.fg, None),
+    ];
+    let l = art::hero_layout(cols, counts.len() as u16);
+    let hero = Hero {
+        label: match next.and_then(|a| a.next_due_at) {
+            Some(n) => format!("Next run · {}", data::abs(n)),
+            None => "Next run".into(),
+        },
+        big: next.and_then(|a| a.next_due_at).map(|n| data::rel(n, now)).unwrap_or_else(|| "Nothing scheduled".into()),
+        name: next.map(|a| a.name.clone()).unwrap_or_default(),
+        counts: counts.iter().map(|c| (c.0.clone(), c.1, c.2)).collect(),
+    };
+    let key = format!("hero|{}|{}|{}|{:?}|{}", hero.label, hero.big, hero.name, hero.counts.iter().map(|c| &c.0).collect::<Vec<_>>(), l.beside);
+    if let Some(k) = g.get(key, cols, l.rows, |f, th, mm| art::hero(f, th, mm, cols, &hero, l)) {
+        let top = d.lines.len();
+        d.pic(k, m, l.rows);
+        // The next run opens it; each count shows those automations.
+        if let Some(a) = next {
+            let w = if l.beside { l.split } else { cols };
+            for r in 0..4 {
+                d.hits.push((top + r, m, m + w, Hit::Show(a.id.clone())));
+            }
+        }
+        let (rows, x0) = if l.beside { (0..4usize, m + l.split) } else { (4..l.rows as usize, m + l.split) };
+        for (i, c) in counts.iter().enumerate() {
+            if let Some(h) = &c.3 {
+                let x = x0 + i as u16 * l.col_w;
+                for r in rows.clone() {
+                    d.hits.push((top + r, x, x + l.col_w, h.clone()));
+                }
+            }
+        }
+    }
+    d.blank();
+
+    if with_timeline {
+        timeline_section(app, g, d, cols, m, now, app.week, true);
+    }
+}
+
+/// The next day or week, drawn, with a switch between them when `switch`.
+#[allow(clippy::too_many_arguments)]
+fn timeline_section(app: &App, g: &mut Gfx, d: &mut Doc, cols: u16, m: u16, now: f64, week: bool, switch: bool) {
+    let th = g.th;
+    let span = if week { 7.0 * 86_400_000.0 } else { 86_400_000.0 };
+    // Drawn again every five minutes, not every second.
+    let q = (now / 300_000.0).floor() * 300_000.0;
+    let ts = TSpan { from: q - span * 0.12, now: q, to: q + span, week };
+    let mut items: Vec<&Automation> = app.items.iter().filter(|a| a.status != "done").collect();
+    let lanes_of = |a: &Automation| sched::upcoming(a, ts.now, ts.to, 400);
+    items.retain(|a| !lanes_of(a).is_empty() || a.last_run_at.is_some_and(|l| l >= ts.from));
+    items.sort_by(|a, b| {
+        let fa = lanes_of(a).first().copied().unwrap_or(f64::MAX);
+        let fb = lanes_of(b).first().copied().unwrap_or(f64::MAX);
+        fa.partial_cmp(&fb).unwrap()
+    });
+    let more = items.len().saturating_sub(10);
+    items.truncate(10);
+    let lanes: Vec<Lane> = items
+        .iter()
+        .map(|a| Lane {
+            name: a.name.clone(),
+            runs: lanes_of(a),
+            last: a.last_run_at.map(|l| (l, a.failed())),
+            color: match a.health() {
+                Health::Failing => th.bad,
+                Health::Paused => th.warn,
+                _ => th.ok,
+            },
+            paused: a.status == "paused",
+        })
+        .collect();
+    let mut head = vec![(s(if week { "NEXT 7 DAYS" } else { "NEXT 24 HOURS" }, fg(ACCENT).add_modifier(Modifier::BOLD)), None)];
+    if switch {
+        head.extend([
+            (s("   ", Style::default()), None),
+            (s("24 hours", if week { dim() } else { bold() }), Some(Hit::Week(false))),
+            (s("  ·  ", dim()), None),
+            (s("7 days", if week { bold() } else { dim() }), Some(Hit::Week(true))),
+        ]);
+    }
+    d.parts(m, head);
+    if lanes.is_empty() {
+        d.text(m, cols as usize, "Nothing runs in this window.", dim());
+    } else {
+        let names = art::Names::for_width(cols);
+        let key = format!(
+            "timeline|{week}|{q}|{}|{}",
+            lanes.iter().map(|l| format!("{}:{}:{:?}:{:?}", l.name, l.runs.len(), l.runs.first(), l.last)).collect::<Vec<_>>().join(";"),
+            names.lane_rows()
+        );
+        let rows = art::timeline_rows(lanes.len(), names);
+        if let Some(k) = g.get(key, cols, rows, |f, th, mm| art::timeline(f, th, mm, cols, names, &lanes, &ts)) {
+            let top = d.lines.len();
+            d.pic(k, m, rows);
+            let per = names.lane_rows() as usize;
+            for (i, a) in items.iter().enumerate() {
+                for r in 0..per {
+                    d.hits.push((top + 1 + i * per + r, m, m + cols, Hit::Show(a.id.clone())));
+                }
+            }
+        }
+        if more > 0 {
+            d.text(m, cols as usize, &format!("… and {more} more", ), dim());
+        }
+    }
+    d.blank();
+}
+
+/// The numbers and the next runs, as terminal text.
+fn text_top(app: &App, d: &mut Doc, inner: usize, m: u16, now: f64) {
 
     // The numbers.
     let failing = app.count(Filter::Failing);
@@ -396,7 +597,9 @@ fn overview(app: &App, w: u16, m: u16, now: f64) -> Doc {
         d.text(m, inner, &format!("… and {} more", up.len() - max_up), dim());
     }
     d.blank();
+}
 
+fn look_and_rest(app: &App, mut d: Doc, inner: usize, m: u16, now: f64, spin: &str) -> Doc {
     // What needs you.
     let mut look: Vec<(&Automation, Span<'static>, String)> = vec![];
     for a in &app.items {
@@ -412,9 +615,17 @@ fn overview(app: &App, w: u16, m: u16, now: f64) -> Doc {
         d.text(m, inner, "All clear. Nothing failing, nothing paused.", dim());
     }
     for (a, tag, why) in look {
-        let name_w = (inner / 2).min(40);
-        let v = vec![s(pad(&tag.content, 12), tag.style), s(pad(&a.name, name_w), Style::default()), s(trunc(&why, inner.saturating_sub(12 + name_w + 1)), dim())];
-        d.whole_row(m, inner as u16, v, Hit::Show(a.id.clone()));
+        if inner >= 72 {
+            let name_w = (inner / 2).min(44);
+            let v = vec![s(pad(&tag.content, 12), tag.style), s(pad(&a.name, name_w), Style::default()), s(trunc(&why, inner.saturating_sub(12 + name_w + 1)), dim())];
+            d.whole_row(m, inner as u16, v, Hit::Show(a.id.clone()));
+        } else {
+            // Narrow: the reason goes on its own line.
+            d.whole_row(m, inner as u16, vec![s(pad(&tag.content, 9), tag.style), s(trunc(&a.name, inner.saturating_sub(9)), Style::default())], Hit::Show(a.id.clone()));
+            if !why.is_empty() {
+                d.whole_row(m, inner as u16, vec![s(" ".repeat(9), Style::default()), s(trunc(&why, inner.saturating_sub(9)), dim())], Hit::Show(a.id.clone()));
+            }
+        }
     }
     d.blank();
 
@@ -428,12 +639,13 @@ fn overview(app: &App, w: u16, m: u16, now: f64) -> Doc {
         }
         for a in ran.iter().take(6) {
             let o = outcome(a.last_outcome.as_deref());
-            let name_w = inner.saturating_sub(12 + 10 + 12);
+            let runs_w = if inner >= 60 { 12 } else { 0 };
+            let name_w = inner.saturating_sub(12 + 9 + runs_w);
             let v = vec![
                 s(pad(&data::rel(a.last_run_at.unwrap(), now), 12), dim()),
-                s(pad(&o.content, 10), o.style),
+                s(pad(&o.content, 9), o.style),
                 s(pad(&a.name, name_w), Style::default()),
-                s(rpad(&format!("run {}", a.run_count), 12), dim()),
+                s(rpad(&format!("run {}", a.run_count), runs_w), dim()),
             ];
             d.whole_row(m, inner as u16, v, Hit::Show(a.id.clone()));
         }
@@ -455,8 +667,9 @@ fn overview(app: &App, w: u16, m: u16, now: f64) -> Doc {
             let name = list[0].project();
             let n = list.len();
             let tail = if next.is_finite() { format!("{n} · next {}", data::rel(next, now)) } else { format!("{n}") };
-            let dir_w = inner.saturating_sub(18 + 20);
-            let v = vec![s(pad(&name, 18), bold()), s(pad(&data::tilde(&dir), dir_w), dim()), s(rpad(&tail, 20), Style::default())];
+            let (name_w, tail_w) = (if inner >= 64 { 18 } else { inner.saturating_sub(20) }, 20);
+            let dir_w = if inner >= 64 { inner.saturating_sub(name_w + tail_w) } else { 0 };
+            let v = vec![s(pad(&name, name_w), bold()), s(pad(&data::tilde(&dir), dir_w), dim()), s(rpad(&tail, tail_w), Style::default())];
             d.whole_row(m, inner as u16, v, Hit::Show(first.id.clone()));
         }
         d.blank();
@@ -499,7 +712,7 @@ fn overview(app: &App, w: u16, m: u16, now: f64) -> Doc {
 // ---------------------------------------------------------------------------------------------
 // The list, and one automation in full.
 
-fn list_page(f: &mut Frame, app: &mut App, body: Rect, m: u16, now: f64) {
+fn list_page(f: &mut Frame, app: &mut App, mut gfx: Option<&mut Gfx>, body: Rect, m: u16, now: f64) {
     let show_detail = app.wide || app.detail_open;
     let list_w = if app.wide { (body.width * 45 / 100).clamp(46, 72) } else { body.width };
     let list_area = Rect { x: body.x, y: body.y, width: list_w, height: body.height };
@@ -522,7 +735,7 @@ fn list_page(f: &mut Frame, app: &mut App, body: Rect, m: u16, now: f64) {
     if show_detail {
         let x = if app.wide { 2 } else { m };
         let doc = match app.selected() {
-            Some(a) => detail(app, a, detail_area.width, x, now),
+            Some(a) => detail(app, gfx.as_deref_mut(), a, detail_area.width, x, now),
             None => {
                 let mut d = Doc::default();
                 d.blank();
@@ -531,7 +744,7 @@ fn list_page(f: &mut Frame, app: &mut App, body: Rect, m: u16, now: f64) {
             }
         };
         let mut off = app.detail_off;
-        render_doc(f, &mut app.hits, &doc, detail_area, &mut off);
+        render_doc(f, &mut app.hits, gfx, &doc, detail_area, &mut off);
         app.detail_off = off;
     }
 }
@@ -623,22 +836,42 @@ fn list(f: &mut Frame, app: &mut App, area: Rect, m: u16, now: f64) {
     }
 }
 
-fn detail(app: &App, a: &Automation, w: u16, x: u16, now: f64) -> Doc {
+fn detail(app: &App, mut gfx: Option<&mut Gfx>, a: &Automation, w: u16, x: u16, now: f64) -> Doc {
     let mut d = Doc::default();
-    let inner = (w.saturating_sub(x + 2) as usize).min(110);
+    let inner = (w.saturating_sub(x + 2) as usize).min(120);
     let spin = SPIN[app.tick % SPIN.len()];
     if !app.wide {
         d.parts(x, vec![(s("‹ Back", fg(ACCENT)), Some(Hit::Button(Button::Back)))]);
     }
     d.blank();
-    d.text(x, inner, &a.name, bold());
-    d.push(vec![
-        s(" ".repeat(x as usize), Style::default()),
-        dot(a),
-        s(" ", Style::default()),
-        health_word(a),
-        s(format!("  ·  {}  ·  {}", a.kind(), a.when()), dim()),
-    ]);
+    let drawn = gfx.as_deref_mut().filter(|g| g.m.is_some()).and_then(|g| {
+        let th = g.th;
+        let pill = match a.health() {
+            Health::Failing => ("Failing", th.bad),
+            Health::Active => ("Active", th.ok),
+            Health::Paused => ("Paused", th.warn),
+            Health::Done => ("Done", th.muted),
+        };
+        let cols = inner as u16;
+        g.get(format!("title|{}|{}", a.name, pill.0), cols, 2, |f, th, mm| art::title(f, th, mm, cols, &a.name, pill))
+    });
+    match drawn {
+        // The pill says how it is; the line below says what and when.
+        Some(k) => {
+            d.pic(k, x, 2);
+            d.push(vec![s(" ".repeat(x as usize), Style::default()), s(format!("{}  ·  {}", a.kind(), a.when()), dim())]);
+        }
+        None => {
+            d.text(x, inner, &a.name, bold());
+            d.push(vec![
+                s(" ".repeat(x as usize), Style::default()),
+                dot(a),
+                s(" ", Style::default()),
+                health_word(a),
+                s(format!("  ·  {}  ·  {}", a.kind(), a.when()), dim()),
+            ]);
+        }
+    }
     d.blank();
 
     // What you can do.
@@ -708,6 +941,32 @@ fn detail(app: &App, a: &Automation, w: u16, x: u16, now: f64) -> Doc {
     d.field(x, inner, "Runs", vec![s(a.run_count.to_string(), Style::default())]);
     if let Some(e) = a.expires {
         d.field(x, inner, "Expires", vec![s(data::abs(e), Style::default()), s(format!("  {}", data::rel(e, now)), dim())]);
+    }
+    if let Some(g) = gfx.filter(|g| g.m.is_some() && inner >= 40) {
+        let q = (now / 300_000.0).floor() * 300_000.0;
+        let span = 7.0 * 86_400_000.0;
+        let ts = TSpan { from: q - span * 0.12, now: q, to: q + span, week: true };
+        let th = g.th;
+        let lane = Lane {
+            name: a.name.clone(),
+            runs: sched::upcoming(a, ts.now, ts.to, 400),
+            last: a.last_run_at.map(|l| (l, a.failed())),
+            color: match a.health() {
+                Health::Failing => th.bad,
+                Health::Paused => th.warn,
+                _ => th.ok,
+            },
+            paused: a.status == "paused",
+        };
+        if !lane.runs.is_empty() || lane.last.is_some_and(|l| l.0 >= ts.from) {
+            let cols = inner as u16;
+            let key = format!("strip|{}|{q}|{}|{:?}|{:?}|{}", a.id, lane.runs.len(), lane.runs.first(), lane.last, a.status);
+            let rows = art::timeline_rows(1, art::Names::None);
+            if let Some(k) = g.get(key, cols, rows, |f, th, mm| art::timeline(f, th, mm, cols, art::Names::None, std::slice::from_ref(&lane), &ts)) {
+                d.blank();
+                d.pic(k, x, rows);
+            }
+        }
     }
     d.blank();
 

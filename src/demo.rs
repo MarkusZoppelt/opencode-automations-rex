@@ -2,6 +2,7 @@
 //! OpenCode. Nothing here comes from a real setup.
 
 use crate::data::Automation;
+use crate::sys;
 use serde_json::{json, Value};
 
 const HOUR: f64 = 3_600_000.0;
@@ -13,22 +14,15 @@ fn home(p: &str) -> String {
 
 /// The next time the clock shows h:m, on weekday `wd` (0 is Sunday) if given.
 fn next(now: f64, wd: Option<u32>, h: u32, m: u32) -> f64 {
-    use chrono::{Datelike, Duration, Local, TimeZone};
-    let Some(n) = Local.timestamp_millis_opt(now as i64).single() else { return now };
-    let mut t = n.date_naive().and_hms_opt(h, m, 0).unwrap_or_default();
-    if let Some(wd) = wd {
-        let today = n.weekday().num_days_from_sunday();
-        t += Duration::days(((wd + 7 - today) % 7) as i64);
-    }
-    if t <= n.naive_local() {
-        t += Duration::days(if wd.is_some() { 7 } else { 1 });
-    }
-    Local.from_local_datetime(&t).earliest().map(|x| x.timestamp_millis() as f64).unwrap_or(now)
+    let n = sys::local(now);
+    (0..8)
+        .map(|d| sys::from_local(n.year, n.month, n.day as i64 + d, h, m))
+        .find(|t| *t > now && wd.is_none_or(|w| sys::local(*t).wday == w))
+        .unwrap_or(now)
 }
 
 fn once(at: &str) -> f64 {
-    use chrono::{Local, NaiveDateTime, TimeZone};
-    NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M").ok().and_then(|d| Local.from_local_datetime(&d).earliest()).map(|x| x.timestamp_millis() as f64).unwrap_or(0.0)
+    crate::data::parse_at(at).map(|(y, mo, d, h, mi)| sys::from_local(y, mo, d as i64, h, mi)).unwrap_or(0.0)
 }
 
 pub fn automations(now: f64) -> Vec<Automation> {

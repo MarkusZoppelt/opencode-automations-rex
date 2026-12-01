@@ -10,13 +10,16 @@
 //! --demo shows made-up automations and summaries and never talks to OpenCode.
 
 mod app;
+mod art;
 mod data;
 mod demo;
+mod gfx;
+mod sched;
+mod sys;
 mod ui;
 
 use anyhow::{bail, Context, Result};
 use app::{App, Filter, Msg, Page};
-use base64::Engine as _;
 use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEventKind};
 use crossterm::{execute, terminal};
 use data::{Api, ModelRef};
@@ -43,7 +46,12 @@ struct Args {
     glance: bool,
     snap: bool,
     ansi: bool,
+    png: Option<PathBuf>,
+    cell: (u32, u32),
+    theme: Option<bool>,
     demo: bool,
+    pixels: bool,
+    notify: bool,
     size: (u16, u16),
     /// What to pass again when Rex resumes the pane.
     resume: Vec<String>,
@@ -60,7 +68,13 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
         glance: false,
         snap: false,
         ansi: false,
+        png: None,
+        cell: (14, 28),
+        theme: None,
         demo: false,
+        // Rex and the other terminals that speak the Kitty graphics protocol.
+        pixels: matches!(std::env::var("TERM_PROGRAM").as_deref(), Ok("rex" | "ghostty" | "kitty" | "WezTerm")),
+        notify: true,
         size: (120, 40),
         resume: vec![],
     };
@@ -81,6 +95,25 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--glance" => a.glance = true,
             "--snap" => a.snap = true,
             "--ansi" => a.ansi = true,
+            "--png" => a.png = it.next().map(PathBuf::from),
+            "--light" | "--dark" => {
+                a.theme = Some(arg == "--dark");
+                a.resume.push(arg.clone());
+            }
+            "--cell" => {
+                let v = it.next().unwrap_or_default();
+                if let Some((w, h)) = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
+                    a.cell = (w, h);
+                }
+            }
+            "--no-notify" => {
+                a.notify = false;
+                a.resume.push("--no-notify".into());
+            }
+            "--no-pixels" => {
+                a.pixels = false;
+                a.resume.push("--no-pixels".into());
+            }
             "--demo" => {
                 a.demo = true;
                 a.resume.push("--demo".into());
@@ -169,6 +202,118 @@ fn main() -> Result<()> {
             println!("{}", summary(&list, data::now_ms()));
             Ok(())
         }
+        Some("explain") => {
+            argv.next();
+            let id = argv.next().context("which automation? pass its id")?;
+            let (fresh, a) = fresh_flag(argv)?;
+            let api = api(&a)?;
+            let auto = api.get(&id)?;
+            let mut notes = if a.demo { data::Notes::memory() } else { data::Notes::load() };
+            let note = match notes.map.get(&id).filter(|n| !fresh && n.version == auto.time.updated) {
+                Some(n) => n.clone(),
+                None => {
+                    let text = api.generate(&data::explain_prompt(&auto, data::now_ms()))?;
+                    let n = data::Note { text, at: data::now_ms(), model: api.model.label(), version: auto.time.updated };
+                    notes.put(&id, n.clone());
+                    let _ = send("notes");
+                    n
+                }
+            };
+            println!("{}", json!({ "id": id, "name": auto.name, "text": note.text, "model": note.model, "ago": data::rel(note.at, data::now_ms()) }));
+            Ok(())
+        }
+        Some("brief") => {
+            argv.next();
+            let (fresh, a) = fresh_flag(argv)?;
+            let api = api(&a)?;
+            let mut notes = if a.demo { data::Notes::memory() } else { data::Notes::load() };
+            let now = data::now_ms();
+            // A briefing stays good for half an hour.
+            let note = match notes.map.get(data::BRIEF).filter(|n| !fresh && now - n.at < 1_800_000.0) {
+                Some(n) => n.clone(),
+                None => {
+                    let text = api.generate(&data::brief_prompt(&api.list()?, now))?;
+                    let n = data::Note { text, at: now, model: api.model.label(), version: 0.0 };
+                    notes.put(data::BRIEF, n.clone());
+                    let _ = send("notes");
+                    n
+                }
+            };
+            println!("{}", json!({ "text": note.text, "model": note.model, "ago": data::rel(note.at, now) }));
+            Ok(())
+        }
+        Some("sessions") => {
+            // The sessions automations belong to, with their titles, for the palette.
+            argv.next();
+            let a = parse(argv)?;
+            let api = api(&a)?;
+            let mut seen: Vec<(String, String)> = vec![];
+            for x in api.list()? {
+                if let Some(ses) = x.session_id {
+                    if !seen.iter().any(|s| s.0 == ses) {
+                        seen.push((ses, x.directory));
+                    }
+                }
+            }
+            let titles: Vec<_> = seen
+                .iter()
+                .map(|(ses, _)| {
+                    let (api, ses) = (api.clone(), ses.clone());
+                    std::thread::spawn(move || api.session_title(&ses).unwrap_or_default())
+                })
+                .collect();
+            let out: Vec<_> = seen.iter().zip(titles).map(|((id, dir), t)| json!({ "id": id, "directory": dir, "title": t.join().unwrap_or_default() })).collect();
+            println!("{}", serde_json::Value::Array(out));
+            Ok(())
+        }
+        Some("schedule") => {
+            // What a typed schedule means, or that it means nothing.
+            argv.next();
+            let text = argv.take_while(|x| !x.starts_with("--")).collect::<Vec<_>>().join(" ");
+            match data::parse_schedule(&text) {
+                Some(t) => println!("{}", json!({ "trigger": t, "text": data::trigger_text(&t) })),
+                None => bail!("can't read “{text}” as a schedule"),
+            }
+            Ok(())
+        }
+        Some("create") => {
+            // Reads {name, directory, schedule, prompt, session?} on standard input.
+            argv.next();
+            let a = parse(argv)?;
+            let api = api(&a)?;
+            let mut input = String::new();
+            std::io::stdin().read_to_string(&mut input)?;
+            let v: serde_json::Value = serde_json::from_str(&input).context("create reads JSON on standard input")?;
+            let field = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+            let name = field("name").context("a name, please")?;
+            let dir = expand(&field("directory").context("which folder?")?);
+            let prompt = field("prompt").context("what should it do?")?;
+            let schedule = field("schedule").context("when should it run?")?;
+            let trigger = data::parse_schedule(&schedule).with_context(|| format!("can't read “{schedule}” as a schedule"))?;
+            let session = match field("session") {
+                Some(s) => s,
+                None => api.create_session(&name, &dir)?,
+            };
+            let made = api.create(&json!({
+                "sessionID": session,
+                "directory": dir,
+                "name": name,
+                "trigger": trigger,
+                "action": { "type": "prompt", "prompt": prompt, "to": { "session": session } },
+            }))?;
+            let _ = send("refresh");
+            println!("{}", json!({ "id": made.id, "session": session, "when": made.when() }));
+            Ok(())
+        }
+        Some("delete") => {
+            argv.next();
+            let id = argv.next().context("which automation? pass its id")?;
+            let a = parse(argv)?;
+            api(&a)?.delete(&id)?;
+            let _ = send("refresh");
+            println!("deleted");
+            Ok(())
+        }
         Some(cmd @ ("pause" | "resume" | "toggle")) => {
             let cmd = cmd.to_string();
             argv.next();
@@ -191,6 +336,13 @@ fn main() -> Result<()> {
         }
         _ => run(parse(argv)?),
     }
+}
+
+/// `--fresh` and the usual options.
+fn fresh_flag(argv: impl Iterator<Item = String>) -> Result<(bool, Args)> {
+    let mut fresh = false;
+    let rest: Vec<String> = argv.filter(|x| if x == "--fresh" { fresh = true; false } else { true }).collect();
+    Ok((fresh, parse(rest.into_iter())?))
 }
 
 /// What Rex's palette lists.
@@ -227,7 +379,7 @@ fn summary(list: &[data::Automation], now: f64) -> serde_json::Value {
 // Telling Rex what's going on: program status records (OSC 7501).
 
 fn b64(t: &str) -> String {
-    base64::engine::general_purpose::STANDARD.encode(t)
+    sys::b64(t.as_bytes())
 }
 
 fn clean(t: &str, max: usize) -> String {
@@ -329,14 +481,13 @@ impl Reporter {
 // Coming back after Rex restarts (OSC 7577).
 
 fn resume_report(out: &mut impl Write, argv: Option<&[String]>) -> std::io::Result<()> {
-    use sha2::{Digest, Sha256};
     let Ok(token) = std::env::var("OSC7577_TOKEN") else { return Ok(()) };
     let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let body = match argv {
         Some(argv) => format!("pid={}:time={time}:argv={}", std::process::id(), argv.iter().map(|a| b64(a)).collect::<Vec<_>>().join(",")),
         None => format!("pid={}:time={time}:clear=1", std::process::id()),
     };
-    let mac: String = Sha256::digest(format!("{body}:{token}").as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+    let mac = sys::sha256_hex(format!("{body}:{token}").as_bytes());
     write!(out, "\x1b]7577;{body}:mac={mac}\x1b\\")?;
     out.flush()
 }
@@ -371,9 +522,17 @@ fn run(a: Args) -> Result<()> {
                 app.notes.put(&x.id, data::Note { text: demo::explain(&x.id), at: now - 60_000.0, model: label.clone(), version: x.time.updated });
             }
         }
+        if a.png.is_some() {
+            let mut g = gfx::Gfx::new(gfx::Theme::fallback(a.theme.unwrap_or(true)));
+            g.resize(Some(gfx::M { cw: a.cell.0, ch: a.cell.1 }));
+            app.gfx = Some(g);
+        }
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(a.size.0, a.size.1))?;
         term.draw(|f| ui::draw(f, &mut app))?;
         let buf = term.backend().buffer().clone();
+        if let (Some(path), Some(g)) = (&a.png, app.gfx.as_mut()) {
+            return png_frame(&buf, a.size.0, a.size.1, g, path);
+        }
         if a.ansi {
             print!("{}", ansi(&buf, a.size.0, a.size.1));
             return Ok(());
@@ -411,6 +570,11 @@ fn run(a: Args) -> Result<()> {
 
     terminal::enable_raw_mode()?;
     let mut out = std::io::stdout();
+    if a.pixels {
+        let th = a.theme.map(gfx::Theme::fallback).unwrap_or_else(gfx::Theme::auto);
+        th.apply(&mut out)?;
+        app.gfx = Some(gfx::Gfx::new(th));
+    }
     execute!(out, terminal::EnterAlternateScreen, event::EnableMouseCapture, crossterm::cursor::Hide)?;
     write!(out, "\x1b]2;Automations\x1b\\")?;
     if !a.glance {
@@ -429,7 +593,7 @@ fn run(a: Args) -> Result<()> {
 
     app.fetch();
     let mut pending = (a.select.clone(), a.explain, a.brief);
-    let result = event_loop(&mut app, &mut term, &rx, listener.as_ref(), &mut pending);
+    let result = event_loop(&mut app, &mut term, &rx, listener.as_ref(), &mut pending, a.notify && !a.glance);
     if app.user_quit && !a.glance {
         let _ = resume_report(term.backend_mut(), None);
     }
@@ -499,8 +663,85 @@ fn ansi(buf: &ratatui::buffer::Buffer, w: u16, h: u16) -> String {
     out
 }
 
+/// A frame the way Rex shows it, text and drawings, in a window, as a PNG.
+fn png_frame(buf: &ratatui::buffer::Buffer, cols: u16, rows: u16, g: &mut gfx::Gfx, path: &std::path::Path) -> Result<()> {
+    use gfx::{Canvas, Rgb};
+    use ratatui::style::{Color, Modifier};
+    let m = g.m.context("no cell size")?;
+    let th = g.th;
+    if !g.fonts.load_mono() {
+        bail!("no monospace font found to draw the grid with");
+    }
+    let (cw, ch) = (m.cw as f32, m.ch as f32);
+    let mut grid = Canvas::new(cols as u32 * m.cw, rows as u32 * m.ch, th.bg);
+    let px = (cw / 0.6).min(ch * 0.82);
+    let named = |c: Color, d: Rgb| match c {
+        Color::Cyan => th.accent,
+        Color::Green => th.ok,
+        Color::Yellow => th.warn,
+        Color::Red => th.bad,
+        Color::Magenta => th.new,
+        Color::Rgb(r, g, b) => Rgb(r, g, b),
+        _ => d,
+    };
+    for y in 0..rows {
+        for x in 0..cols {
+            let cell = &buf[(x, y)];
+            let mut fg = named(cell.fg, th.fg);
+            let mut bg = named(cell.bg, th.bg);
+            if cell.modifier.contains(Modifier::DIM) {
+                fg = fg.mix(th.bg, 0.5);
+            }
+            if cell.modifier.contains(Modifier::REVERSED) {
+                std::mem::swap(&mut fg, &mut bg);
+                if bg == th.fg {
+                    bg = th.fg.mix(th.bg, 0.15);
+                }
+            }
+            let (x0, y0) = (x as f32 * cw, y as f32 * ch);
+            if bg != th.bg {
+                grid.rect(x0, y0, cw, ch, bg, 1.0);
+            }
+            let sym = cell.symbol();
+            if sym != " " {
+                // Lines that join from cell to cell.
+                match sym {
+                    "─" => grid.rect(x0, y0 + ch / 2.0, cw, (ch / 34.0).max(1.0), fg, 1.0),
+                    "━" => grid.rect(x0, y0 + ch / 2.0 - ch / 34.0, cw, (ch / 17.0).max(2.0), fg, 1.0),
+                    "│" => grid.rect(x0 + cw / 2.0, y0, (cw / 16.0).max(1.0), ch, fg, 1.0),
+                    "▕" => grid.rect(x0 + cw * 0.8, y0, cw * 0.2, ch, fg, 1.0),
+                    "▌" => grid.rect(x0, y0, cw * 0.5, ch, fg, 1.0),
+                    _ => {
+                        grid.text_in(&mut g.fonts, true, px, x0, y0 + ch * 0.7, fg, sym);
+                    }
+                }
+            }
+        }
+    }
+    for (key, (x, y, from, n)) in g.want.clone() {
+        if let Some(img) = g.image(&key) {
+            grid.paste(&img.canvas, x as u32 * m.cw, y as u32 * m.ch, from as u32 * m.ch, n as u32 * m.ch);
+        }
+    }
+    // In a window, with round corners and the three lights.
+    let (pad, bar) = (m.cw * 2, m.ch * 3 / 2);
+    let (w, h) = (grid.w + pad * 2, grid.h + bar + pad);
+    let mut win = Canvas::clear(w, h);
+    let r = ch * 0.4;
+    win.rrect(0.0, 0.0, w as f32, h as f32, r, th.bg.mix(th.fg, 0.18), 1.0);
+    win.rrect(1.0, 1.0, w as f32 - 2.0, h as f32 - 2.0, r - 1.0, th.bg, 1.0);
+    for (i, c) in [Rgb(0xff, 0x5f, 0x57), Rgb(0xfe, 0xbc, 0x2e), Rgb(0x28, 0xc8, 0x40)].into_iter().enumerate() {
+        win.circle(pad as f32 + i as f32 * ch * 0.62 + ch * 0.18, bar as f32 / 2.0, ch * 0.18, c, 1.0);
+    }
+    win.paste(&grid, pad, bar, 0, grid.h);
+    win.save_png(path)?;
+    Ok(())
+}
+
 fn restore() {
     let mut out = std::io::stdout();
+    let _ = gfx::Gfx::forget_all(&mut out);
+    let _ = gfx::Theme::reset(&mut out);
     let _ = write!(out, "\x1b]7501;state=clear\x1b\\");
     let _ = execute!(out, event::DisableMouseCapture, terminal::LeaveAlternateScreen, crossterm::cursor::Show);
     let _ = terminal::disable_raw_mode();
@@ -508,7 +749,7 @@ fn restore() {
 
 type Term = Terminal<CrosstermBackend<std::io::Stdout>>;
 
-fn event_loop(app: &mut App, term: &mut Term, rx: &mpsc::Receiver<Msg>, listener: Option<&UnixListener>, pending: &mut (Option<String>, bool, bool)) -> Result<()> {
+fn event_loop(app: &mut App, term: &mut Term, rx: &mpsc::Receiver<Msg>, listener: Option<&UnixListener>, pending: &mut (Option<String>, bool, bool), notify: bool) -> Result<()> {
     let mut reporter = Reporter::default();
     let mut dirty = true;
     let mut last_draw = Instant::now();
@@ -522,10 +763,33 @@ fn event_loop(app: &mut App, term: &mut Term, rx: &mpsc::Receiver<Msg>, listener
         // Clocks on screen move once a second.
         if dirty || last_draw.elapsed() >= Duration::from_secs(1) {
             app.mark_seen();
+            if let Some(g) = app.gfx.as_mut() {
+                let ws = terminal::window_size().ok().filter(|w| w.width > 0 && w.columns > 0 && w.rows > 0);
+                g.resize(ws.map(|w| {
+                    let (cw, ch) = (w.width as u32 / w.columns as u32, w.height as u32 / w.rows as u32);
+                    // Rex counts in points; draw at twice that for a Retina screen and let it scale.
+                    let k = if ch < 24 { 2 } else { 1 };
+                    gfx::M { cw: cw * k, ch: ch * k }
+                }));
+            }
+            term.backend_mut().write_all(b"\x1b[?2026h")?;
             term.draw(|f| ui::draw(f, app))?;
+            if let Some(g) = app.gfx.as_mut() {
+                g.flush(term.backend_mut())?;
+            }
+            term.backend_mut().write_all(b"\x1b[?2026l")?;
+            term.backend_mut().flush()?;
             last_draw = Instant::now();
             dirty = false;
             reporter.report(app, term.backend_mut())?;
+            // A native notification for each run seen while the pane is open (OSC 777).
+            for (title, body) in std::mem::take(&mut app.notices) {
+                if notify {
+                    let title = clean(&title, 120).replace(';', ",");
+                    write!(term.backend_mut(), "\x1b]777;notify;{title};{}\x1b\\", clean(&body, 400))?;
+                    term.backend_mut().flush()?;
+                }
+            }
         }
         if event::poll(Duration::from_millis(80))? {
             loop {
@@ -636,6 +900,13 @@ fn serve(app: &mut App, mut stream: UnixStream) {
         },
         "refresh" => {
             app.fetch();
+            "ok".into()
+        }
+        "notes" => {
+            // Something in the palette wrote a summary; show it here too.
+            if !app.api.demo {
+                app.notes = data::Notes::load();
+            }
             "ok".into()
         }
         _ => format!("unknown command {cmd}"),

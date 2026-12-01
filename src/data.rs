@@ -1,7 +1,7 @@
 //! What OpenCode knows about automations, read through `opencode api`, and how to say it.
 
 use anyhow::{bail, Context, Result};
-use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
+use crate::sys;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -242,6 +242,23 @@ impl Api {
         Ok(v.get("title").and_then(Value::as_str).unwrap_or("").to_string())
     }
 
+    /// A new session for an automation to belong to, in `dir`.
+    pub fn create_session(&self, title: &str, dir: &str) -> Result<String> {
+        if self.demo {
+            bail!("the demo can't create anything");
+        }
+        let body = json!({ "title": title, "location": { "directory": dir } }).to_string();
+        let v: Value = self.data(&["POST", "/api/session", "-d", &body])?;
+        v.get("id").and_then(Value::as_str).map(String::from).context("OpenCode made a session without an id")
+    }
+
+    pub fn create(&self, body: &Value) -> Result<Automation> {
+        if self.demo {
+            bail!("the demo can't create anything");
+        }
+        self.data(&["POST", "/api/experimental/automation", "-d", &body.to_string()])
+    }
+
     /// One stateless generation, no session.
     pub fn generate(&self, prompt: &str) -> Result<String> {
         #[derive(Deserialize)]
@@ -260,6 +277,24 @@ impl Api {
         let t: T = self.data(&["POST", "/api/experimental/generate/text", "-d", &body])?;
         Ok(t.text.trim().to_string())
     }
+}
+
+/// What a person types for a schedule, as a trigger: a cron line, "every 2 hours", "in 20
+/// minutes", or a time like "2027-01-02T10:00".
+pub fn parse_schedule(text: &str) -> Option<Value> {
+    let t = text.trim();
+    let low = t.to_lowercase();
+    if t.split_whitespace().count() == 5 && t.split_whitespace().all(|f| f.chars().all(|c| c.is_ascii_alphanumeric() || "*/,-".contains(c))) {
+        return crate::sched::cron(t, now_ms(), now_ms() + 400.0 * 86_400_000.0, 1).first().map(|_| json!({ "type": "cron", "cron": t }));
+    }
+    if let Some(rest) = low.strip_prefix("every ") {
+        let rest = if rest.starts_with(|c: char| c.is_ascii_digit()) { rest.to_string() } else { format!("1 {rest}") };
+        return crate::sched::duration(&rest).map(|_| json!({ "type": "every", "every": rest }));
+    }
+    if low.starts_with("in ") && crate::sched::duration(&low[3..]).is_some() {
+        return Some(json!({ "type": "at", "at": low }));
+    }
+    parse_at(t).map(|_| json!({ "type": "at", "at": t }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -349,9 +384,9 @@ pub fn trigger_text(t: &Value) -> String {
         Some("every") => format!("Every {}", s("every")),
         Some("at") => {
             let at = s("at");
-            match NaiveDateTime::parse_from_str(&at, "%Y-%m-%dT%H:%M") {
-                Ok(d) => format!("Once, {}", d.format("%-d %b %Y %H:%M")),
-                Err(_) => format!("Once, {at}"),
+            match parse_at(&at) {
+                Some((y, mo, d, h, mi)) => format!("Once, {d} {} {y} {h:02}:{mi:02}", sys::MONTH[(mo - 1) as usize]),
+                None => format!("Once, {at}"),
             }
         }
         Some("event") => format!("On {} {}", s("server"), s("event")),
@@ -359,8 +394,18 @@ pub fn trigger_text(t: &Value) -> String {
     }
 }
 
+/// "2027-01-14T10:00", as `at` triggers write a wall-clock time.
+pub fn parse_at(at: &str) -> Option<(i32, u32, u32, u32, u32)> {
+    let (date, time) = at.split_once('T')?;
+    let mut d = date.split('-').map(|x| x.parse::<u32>().ok());
+    let mut t = time.split(':').map(|x| x.parse::<u32>().ok());
+    let (y, mo, day) = (d.next()??, d.next()??, d.next()??);
+    let (h, mi) = (t.next()??, t.next()??);
+    ((1..=12).contains(&mo) && (1..=31).contains(&day) && h < 24 && mi < 60).then_some((y as i32, mo, day, h, mi))
+}
+
 pub fn now_ms() -> f64 {
-    Local::now().timestamp_millis() as f64
+    sys::now_ms()
 }
 
 /// "in 3h 12m", "2d ago".
@@ -396,22 +441,23 @@ pub fn rel(ms: f64, now: f64) -> String {
 
 /// "today 18:00", "Fri 22:24", "2 Jan 2027 10:00".
 pub fn abs(ms: f64) -> String {
-    let Some(t) = Local.timestamp_millis_opt(ms as i64).single() else { return "?".into() };
-    let now = Local::now();
-    let days = (t.date_naive() - now.date_naive()).num_days();
-    let hm = t.format("%H:%M");
+    let t = sys::local(ms);
+    let now = sys::local(now_ms());
+    let days = sys::days_between(&now, &t);
+    let hm = format!("{:02}:{:02}", t.hour, t.min);
     match days {
         0 => format!("today {hm}"),
         1 => format!("tomorrow {hm}"),
         -1 => format!("yesterday {hm}"),
-        d if d.abs() <= 6 => format!("{} {hm}", t.format("%a")),
-        _ if t.year() == now.year() => format!("{} {hm}", t.format("%-d %b")),
-        _ => format!("{} {hm}", t.format("%-d %b %Y")),
+        d if d.abs() <= 6 => format!("{} {hm}", &sys::DAY[t.wday as usize][..3]),
+        _ if t.year == now.year => format!("{} {} {hm}", t.day, sys::MONTH[(t.month - 1) as usize]),
+        _ => format!("{} {} {} {hm}", t.day, sys::MONTH[(t.month - 1) as usize], t.year),
     }
 }
 
 pub fn date(ms: f64) -> String {
-    Local.timestamp_millis_opt(ms as i64).single().map(|t| t.format("%-d %b %Y").to_string()).unwrap_or_default()
+    let t = sys::local(ms);
+    format!("{} {} {}", t.day, sys::MONTH[(t.month - 1) as usize], t.year)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -467,7 +513,10 @@ pub fn brief_prompt(all: &[Automation], now: f64) -> String {
          Cover what runs in the next 24 hours, anything failing or paused that deserves a look, and \
          anything that seems redundant, risky or misconfigured. Use names and times. Leave out what is \
          uneventful.\n\nAutomations:\n",
-        Local::now().format("%A %-d %b %Y %H:%M")
+        {
+            let t = sys::local(now);
+            format!("{} {} {} {} {:02}:{:02}", sys::DAY[t.wday as usize], t.day, sys::MONTH[(t.month - 1) as usize], t.year, t.hour, t.min)
+        }
     );
     for (i, a) in all.iter().enumerate() {
         let next = a.next_due_at.map(|n| format!("{} ({})", abs(n), rel(n, now))).unwrap_or_else(|| "none".into());
@@ -570,6 +619,17 @@ mod tests {
         assert_eq!(rel(3_600_000.0 * 2.0 + 60_000.0 * 18.0, 0.0), "in 2h 18m");
         assert_eq!(rel(-86_400_000.0 * 2.0, 0.0), "2d ago");
         assert_eq!(rel(10_000.0, 0.0), "now");
+    }
+
+    #[test]
+    fn schedules() {
+        assert_eq!(parse_schedule("0 8 * * 1-5").unwrap()["type"], "cron");
+        assert_eq!(parse_schedule("every 2 hours").unwrap()["every"], "2 hours");
+        assert_eq!(parse_schedule("every hour").unwrap()["every"], "1 hour");
+        assert_eq!(parse_schedule("in 20 minutes").unwrap()["at"], "in 20 minutes");
+        assert_eq!(parse_schedule("2027-01-02T10:00").unwrap()["type"], "at");
+        assert!(parse_schedule("whenever").is_none());
+        assert!(parse_schedule("99 99 * * *").is_none());
     }
 
     #[test]

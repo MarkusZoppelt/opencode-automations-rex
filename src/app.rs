@@ -68,6 +68,8 @@ pub enum Hit {
     /// A row on the dashboard: show it in the list.
     Show(String),
     Button(Button),
+    /// The timeline's span: a day, or a week.
+    Week(bool),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +130,11 @@ pub struct App {
     pub detail_rect: Rect,
     pub body_rect: Rect,
     pub tick: usize,
+    /// Drawings, when the terminal can show them.
+    pub gfx: Option<crate::gfx::Gfx>,
+    pub week: bool,
+    /// Desktop notifications to send: title and body.
+    pub notices: Vec<(String, String)>,
 }
 
 impl App {
@@ -167,6 +174,9 @@ impl App {
             detail_rect: Rect::default(),
             body_rect: Rect::default(),
             tick: 0,
+            gfx: None,
+            week: false,
+            notices: vec![],
         }
     }
 
@@ -286,8 +296,7 @@ impl App {
     }
 
     pub fn copy_id(&mut self, id: &str) {
-        use base64::Engine as _;
-        let b = base64::engine::general_purpose::STANDARD.encode(id);
+        let b = crate::sys::b64(id.as_bytes());
         let mut out = std::io::stdout();
         let _ = std::io::Write::write_all(&mut out, format!("\x1b]52;c;{b}\x07").as_bytes());
         self.say(format!("Copied {id}"), false);
@@ -310,6 +319,13 @@ impl App {
                     for a in &list {
                         if prev.get(&a.id).is_some_and(|n| a.run_count > *n) {
                             self.unseen.insert(a.id.clone());
+                            let line = a.last_output.as_deref().and_then(|o| o.lines().map(str::trim).find(|l| !l.is_empty())).map(String::from);
+                            let (title, body) = if a.failed() {
+                                (format!("{} failed", a.name), line.unwrap_or_else(|| "The run failed. Open the dashboard for the output.".into()))
+                            } else {
+                                (format!("{} ran", a.name), line.unwrap_or_else(|| format!("Next {}", a.next_due_at.map(data::abs).unwrap_or_else(|| "never".into()))))
+                            };
+                            self.notices.push((title, body));
                         }
                     }
                 }
@@ -502,6 +518,7 @@ impl App {
                 self.show(&id);
             }
             Hit::Button(b) => self.press(b),
+            Hit::Week(w) => self.week = w,
         }
     }
 
@@ -570,6 +587,7 @@ impl App {
             K::Char('2') if !self.glance => self.page = Page::List,
             K::Char('r') => self.fetch(),
             K::Char('b') if !list => self.brief(),
+            K::Char('w') if !list => self.week = !self.week,
             K::Char('j') | K::Down if list => self.step(1),
             K::Char('k') | K::Up if list => self.step(-1),
             K::Char('g') | K::Home if list => {
