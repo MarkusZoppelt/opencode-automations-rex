@@ -4,6 +4,17 @@ Your OpenCode automations as a [Rex](https://www.superlogical.com/rex) pane: a d
 runs next and what needs a look, every automation in full, and short summaries written on demand
 by a cheap model.
 
+![The overview: counts, the next runs, what needs a look, and an AI briefing](docs/overview.png)
+
+![Every automation by project, and one in full with its summary, schedule and code](docs/automations.png)
+
+<p>
+  <img src="docs/detail.png" width="49%" alt="One automation in a narrow pane, with its buttons and a summary that flags what to watch">
+  <img src="docs/glance.png" width="49%" alt="Glance: a floating quick look over the current window">
+</p>
+
+The screenshots use `--demo`: made-up automations, nothing from a real setup.
+
 - **Overview.** Counts, the next runs, what failed or is paused, what ran in the last two days,
   your projects, and an **AI briefing**: one click and the model reads every automation and
   writes a few lines on what's coming and what deserves a look.
@@ -34,7 +45,8 @@ nix develop -c cargo build --release
 ```
 
 `--model provider/model#variant` picks the model for summaries; the default is
-`claude-agent/haiku#low`. `--page list`, `--select ID`, `--explain`, `--brief` and `--glance` set
+`claude-agent/haiku#low`. `--demo` shows made-up automations and summaries and never talks to
+OpenCode, to try it out. `--page list`, `--select ID`, `--explain`, `--brief` and `--glance` set
 where it starts.
 
 Keys: `tab` or `1`/`2` switch pages, `↑↓`/`jk` select, `enter` open (in a narrow pane), `p` pause
@@ -63,8 +75,23 @@ prints what the palette lists, and `automations-rex toggle ID` pauses or resumes
 
 ## Checking a screen
 
-`--snap` draws one frame from live data and prints it as text:
+`--snap` draws one frame from live data and prints it as text, `--ansi` adds colour:
 
 ```sh
 automations-rex --snap --size 140x50 --select aut_…
+```
+
+The screenshots are demo frames rendered with [freeze](https://github.com/charmbracelet/freeze),
+which is in the dev shell:
+
+```sh
+for shot in "overview --size 112x46" \
+            "automations --size 150x46 --select aut_demo02releasewatch" \
+            "detail --size 90x44 --select aut_demo05janitor" \
+            "glance --glance --size 84x31"; do
+  set -- $shot; name=$1; shift
+  freeze --execute "$PWD/target/release/automations-rex --demo --snap --ansi $*" -o docs/$name.png \
+    --window --padding 24,28 --margin 0 --border.radius 10 --font.size 14 --line-height 1.25
+  sips -Z 1800 docs/$name.png   # macOS; any resize will do
+done
 ```
