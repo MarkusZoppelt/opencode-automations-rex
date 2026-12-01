@@ -157,6 +157,8 @@ impl ModelRef {
 pub struct Api {
     pub opencode: String,
     pub model: ModelRef,
+    /// Made-up data, no OpenCode: for screenshots and trying it out.
+    pub demo: bool,
 }
 
 fn valid_id(prefix: &str, id: &str) -> Result<()> {
@@ -169,6 +171,10 @@ fn valid_id(prefix: &str, id: &str) -> Result<()> {
 
 impl Api {
     fn call(&self, args: &[&str]) -> Result<String> {
+        if self.demo {
+            // Pause, resume and delete pretend to work; nothing is real.
+            return Ok(String::new());
+        }
         let out = Command::new(&self.opencode)
             .arg("api")
             .args(args)
@@ -198,11 +204,17 @@ impl Api {
     }
 
     pub fn list(&self) -> Result<Vec<Automation>> {
+        if self.demo {
+            return Ok(crate::demo::automations(now_ms()));
+        }
         self.data(&["GET", "/api/experimental/automation"])
     }
 
     pub fn get(&self, id: &str) -> Result<Automation> {
         valid_id("aut_", id)?;
+        if self.demo {
+            return self.list()?.into_iter().find(|a| a.id == id).context("no such automation");
+        }
         self.data(&["GET", &format!("/api/experimental/automation/{id}")])
     }
 
@@ -223,6 +235,9 @@ impl Api {
 
     pub fn session_title(&self, id: &str) -> Result<String> {
         valid_id("ses_", id)?;
+        if self.demo {
+            return crate::demo::session_title(id).context("no such session");
+        }
         let v: Value = self.data(&["GET", &format!("/api/session/{id}")])?;
         Ok(v.get("title").and_then(Value::as_str).unwrap_or("").to_string())
     }
@@ -232,6 +247,14 @@ impl Api {
         #[derive(Deserialize)]
         struct T {
             text: String,
+        }
+        if self.demo {
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+            if prompt.starts_with("You brief") {
+                return Ok(crate::demo::BRIEFING.into());
+            }
+            let id = self.list()?.into_iter().find(|a| prompt.contains(&format!("Name: {}\n", a.name))).map(|a| a.id).unwrap_or_default();
+            return Ok(crate::demo::explain(&id));
         }
         let body = json!({ "prompt": prompt, "model": self.model.json() }).to_string();
         let t: T = self.data(&["POST", "/api/experimental/generate/text", "-d", &body])?;
@@ -479,7 +502,7 @@ pub struct Note {
 
 /// Summaries kept between runs, readable only by you.
 pub struct Notes {
-    path: PathBuf,
+    path: Option<PathBuf>,
     pub map: HashMap<String, Note>,
 }
 
@@ -495,7 +518,12 @@ impl Notes {
         };
         let path = dir.join("summaries.json");
         let map = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        Notes { path, map }
+        Notes { path: Some(path), map }
+    }
+
+    /// Kept in memory only.
+    pub fn memory() -> Notes {
+        Notes { path: None, map: HashMap::new() }
     }
 
     pub fn put(&mut self, key: &str, note: Note) {
@@ -505,16 +533,17 @@ impl Notes {
 
     fn save(&self) -> Result<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let dir = self.path.parent().context("no cache dir")?;
+        let Some(path) = &self.path else { return Ok(()) };
+        let dir = path.parent().context("no cache dir")?;
         std::fs::create_dir_all(dir)?;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-        let tmp = self.path.with_extension("tmp");
+        let tmp = path.with_extension("tmp");
         {
             use std::io::Write;
             let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
             f.write_all(serde_json::to_string(&self.map)?.as_bytes())?;
         }
-        std::fs::rename(&tmp, &self.path)?;
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 }

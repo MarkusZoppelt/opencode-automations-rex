@@ -736,7 +736,8 @@ fn detail(app: &App, a: &Automation, w: u16, x: u16, now: f64) -> Doc {
         "shell" => "Command",
         _ => "Action",
     };
-    d.section(x, title, vec![s(format!("{} lines", body.lines().count()), dim())]);
+    let n = body.lines().count();
+    d.section(x, title, vec![s(format!("{n} line{}", if n == 1 { "" } else { "s" }), dim())]);
     d.block(x, inner, &body, 400);
     if let Some(args) = a.args() {
         d.blank();

@@ -132,6 +132,7 @@ pub struct App {
 
 impl App {
     pub fn new(api: Api, tx: Sender<Msg>, glance: bool) -> App {
+        let notes = if api.demo { Notes::memory() } else { Notes::load() };
         App {
             api,
             tx,
@@ -153,7 +154,7 @@ impl App {
             wide: true,
             confirm: None,
             flash: None,
-            notes: Notes::load(),
+            notes,
             thinking: HashSet::new(),
             sessions: HashMap::new(),
             unseen: BTreeSet::new(),
@@ -301,6 +302,10 @@ impl App {
                 self.error = None;
                 self.fetched_at = Some(data::now_ms());
                 let runs: HashMap<String, u64> = list.iter().map(|a| (a.id.clone(), a.run_count)).collect();
+                if self.api.demo && self.prev_runs.is_none() {
+                    // In the demo, one of them has just run.
+                    self.unseen.insert("aut_demo02releasewatch".into());
+                }
                 if let Some(prev) = &self.prev_runs {
                     for a in &list {
                         if prev.get(&a.id).is_some_and(|n| a.run_count > *n) {

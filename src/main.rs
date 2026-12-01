@@ -1,14 +1,17 @@
 //! automations-rex: your OpenCode automations as a Rex pane.
 //!
 //!   automations-rex [--page overview|list] [--select ID] [--explain] [--brief] [--glance]
-//!                   [--opencode PATH] [--model PROVIDER/MODEL#VARIANT]
+//!                   [--opencode PATH] [--model PROVIDER/MODEL#VARIANT] [--demo]
 //!   automations-rex summary              JSON for Rex's palette
 //!   automations-rex pause|resume|toggle ID
 //!   automations-rex send COMMAND...      select ID | page NAME | filter NAME | explain ID | brief | refresh | ping
-//!   automations-rex --snap [--size WxH]  print one frame as text, for checking a screen
+//!   automations-rex --snap [--size WxH] [--ansi]  print one frame, for checking a screen
+//!
+//! --demo shows made-up automations and summaries and never talks to OpenCode.
 
 mod app;
 mod data;
+mod demo;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -39,6 +42,8 @@ struct Args {
     brief: bool,
     glance: bool,
     snap: bool,
+    ansi: bool,
+    demo: bool,
     size: (u16, u16),
     /// What to pass again when Rex resumes the pane.
     resume: Vec<String>,
@@ -54,6 +59,8 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
         brief: false,
         glance: false,
         snap: false,
+        ansi: false,
+        demo: false,
         size: (120, 40),
         resume: vec![],
     };
@@ -73,6 +80,11 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args> {
             "--brief" => a.brief = true,
             "--glance" => a.glance = true,
             "--snap" => a.snap = true,
+            "--ansi" => a.ansi = true,
+            "--demo" => {
+                a.demo = true;
+                a.resume.push("--demo".into());
+            }
             "--size" => {
                 let v = it.next().unwrap_or_default();
                 if let Some((w, h)) = v.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?))) {
@@ -114,7 +126,7 @@ fn expand(p: &str) -> String {
 
 fn api(a: &Args) -> Result<Api> {
     let model = ModelRef::parse(&a.model).with_context(|| format!("--model {} is not provider/model#variant", a.model))?;
-    Ok(Api { opencode: a.opencode.clone(), model })
+    Ok(Api { opencode: a.opencode.clone(), model, demo: a.demo })
 }
 
 fn socket_path() -> PathBuf {
@@ -346,9 +358,26 @@ fn run(a: Args) -> Result<()> {
         if let Some(id) = &a.select {
             app.show(id);
         }
+        if let Some(ses) = app.selected().and_then(|x| x.session_id.clone()) {
+            let title = app.api.session_title(&ses).ok();
+            app.sessions.insert(ses, title);
+        }
+        if a.demo {
+            // What the summaries would say, already written.
+            let now = data::now_ms();
+            let label = app.api.model.label();
+            app.notes.put(data::BRIEF, data::Note { text: demo::BRIEFING.into(), at: now - 120_000.0, model: label.clone(), version: 0.0 });
+            for x in app.items.clone() {
+                app.notes.put(&x.id, data::Note { text: demo::explain(&x.id), at: now - 60_000.0, model: label.clone(), version: x.time.updated });
+            }
+        }
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(a.size.0, a.size.1))?;
         term.draw(|f| ui::draw(f, &mut app))?;
         let buf = term.backend().buffer().clone();
+        if a.ansi {
+            print!("{}", ansi(&buf, a.size.0, a.size.1));
+            return Ok(());
+        }
         for y in 0..a.size.1 {
             let mut line = String::new();
             let mut skip = 0;
@@ -409,6 +438,65 @@ fn run(a: Args) -> Result<()> {
         let _ = std::fs::remove_file(socket_path());
     }
     result
+}
+
+/// A frame in 24-bit colour, with a fixed dark palette standing in for the terminal's theme.
+fn ansi(buf: &ratatui::buffer::Buffer, w: u16, h: u16) -> String {
+    use ratatui::style::{Color, Modifier};
+    type Rgb = (u8, u8, u8);
+    const FG: Rgb = (0xd5, 0xdb, 0xe4);
+    const BG: Rgb = (0x12, 0x16, 0x1d);
+    let named = |c: Color, d: Rgb| -> Rgb {
+        match c {
+            Color::Cyan => (0x6c, 0xcf, 0xe6),
+            Color::Green => (0x8f, 0xd6, 0x7a),
+            Color::Yellow => (0xf2, 0xc9, 0x6b),
+            Color::Red => (0xf2, 0x87, 0x7c),
+            Color::Magenta => (0xc9, 0xa6, 0xff),
+            Color::Rgb(r, g, b) => (r, g, b),
+            _ => d,
+        }
+    };
+    let mix = |a: Rgb, b: Rgb, t: f32| -> Rgb {
+        let m = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8;
+        (m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+    };
+    let mut out = String::new();
+    for y in 0..h {
+        let mut last = String::new();
+        let mut skip = 0;
+        for x in 0..w {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let cell = &buf[(x, y)];
+            let mut fg = named(cell.fg, FG);
+            let mut bg = named(cell.bg, BG);
+            let m = cell.modifier;
+            if m.contains(Modifier::DIM) {
+                fg = mix(fg, BG, 0.5);
+            }
+            if m.contains(Modifier::REVERSED) {
+                std::mem::swap(&mut fg, &mut bg);
+                if bg == FG {
+                    bg = mix(FG, BG, 0.15);
+                }
+            }
+            let bold = if m.contains(Modifier::BOLD) { "1;" } else { "" };
+            let bgs = if bg == BG { "49".to_string() } else { format!("48;2;{};{};{}", bg.0, bg.1, bg.2) };
+            let sgr = format!("\x1b[0;{bold}38;2;{};{};{};{bgs}m", fg.0, fg.1, fg.2);
+            if sgr != last {
+                out.push_str(&sgr);
+                last = sgr;
+            }
+            let sym = cell.symbol();
+            skip = ui::width(sym).saturating_sub(1);
+            out.push_str(sym);
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    out
 }
 
 fn restore() {
