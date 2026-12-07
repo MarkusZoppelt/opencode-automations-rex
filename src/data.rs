@@ -346,9 +346,21 @@ impl Api {
             return Ok(crate::demo::explain(&id));
         }
         let body = json!({ "prompt": prompt, "model": self.model.json() }).to_string();
-        let t: T = self.data(&["POST", "/api/experimental/generate/text", "-d", &body])?;
+        let t: T = patiently(&[100, 200, 400, 800, 1500, 2000], || self.data(&["POST", "/api/experimental/generate/text", "-d", &body]))?;
         Ok(t.text.trim().to_string())
     }
+}
+
+/// Tries again, after each of these waits in ms, while OpenCode doesn't know the model. After a
+/// quiet spell it answers before the plugins that bring the models have loaded.
+fn patiently<T>(waits: &[u64], mut ask: impl FnMut() -> Result<T>) -> Result<T> {
+    for ms in waits {
+        match ask() {
+            Err(e) if ["Model not found", "Provider not found"].iter().any(|m| e.to_string().starts_with(m)) => std::thread::sleep(std::time::Duration::from_millis(*ms)),
+            r => return r,
+        }
+    }
+    ask()
 }
 
 /// What a person types for a schedule, as a trigger: a cron line, "every 2 hours", "in 20
@@ -745,6 +757,26 @@ mod tests {
         assert_eq!(parse_schedule("2027-01-02T10:00").unwrap()["type"], "at");
         assert!(parse_schedule("whenever").is_none());
         assert!(parse_schedule("99 99 * * *").is_none());
+    }
+
+    #[test]
+    fn waits_for_the_model() {
+        let run = |fails: usize, msg: &'static str| {
+            let mut n = 0;
+            let r = patiently(&[0, 0], || {
+                n += 1;
+                if n <= fails {
+                    bail!(msg)
+                }
+                Ok(())
+            });
+            (r.is_ok(), n)
+        };
+        assert_eq!(run(1, "Model not found: a/b"), (true, 2));
+        assert_eq!(run(2, "Provider not found: a"), (true, 3));
+        // Not forever, and not for anything else: asking twice could cost twice.
+        assert_eq!(run(9, "Model not found: a/b"), (false, 3));
+        assert_eq!(run(9, "Usage limit reached"), (false, 1));
     }
 
     #[test]
