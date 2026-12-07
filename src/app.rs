@@ -179,7 +179,8 @@ impl App {
             fetched_at: None,
             error: None,
             page: Page::Overview,
-            filter: Filter::All,
+            // Paused and finished ones are a filter away.
+            filter: Filter::Active,
             query: String::new(),
             typing: false,
             sel: None,

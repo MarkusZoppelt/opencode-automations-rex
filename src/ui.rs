@@ -513,11 +513,6 @@ fn overview(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> (Doc,
 
     // The rest, in one line.
     let mut parts = vec![(s(format!("{} active", app.count(Filter::Active)), dim()), Some(Hit::Chip(Filter::Active)))];
-    let paused = app.count(Filter::Paused);
-    if paused > 0 {
-        parts.push((s(" · ", dim()), None));
-        parts.push((s(format!("{paused} paused"), dim()), Some(Hit::Chip(Filter::Paused))));
-    }
     parts.push((s(format!(" · {} ran in 24h", app.ran_since(now - 86_400_000.0)), dim()), Some(Hit::Tab(Page::Schedule))));
     if !app.items.is_empty() {
         parts.push((s(" · ", dim()), None));
