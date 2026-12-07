@@ -269,10 +269,16 @@ function M.setup(opts)
     run = function(ctx, args)
       local id, a = choose(args, "Automations", "Choose")
       if not (id and a) then return end
-      local actions = {
+      local actions = {}
+      if type(a.fix) == "string" then
+        actions[1] = { id = "fix", title = a.fix, subtitle = a.why, icon = "star" }
+      end
+      for _, x in ipairs{
         { id = "show", title = "Show in dashboard", subtitle = a.subtitle, icon = "star" },
         { id = "explain", title = "Explain", subtitle = "A few lines on what it does", icon = "document" },
-      }
+      } do
+        actions[#actions + 1] = x
+      end
       if a.status == "active" then
         actions[#actions + 1] = { id = "toggle", title = "Pause", subtitle = "Next run " .. (a.detail or ""), icon = "clock" }
       elseif a.status == "paused" then
@@ -285,6 +291,15 @@ function M.setup(opts)
       local what = rex.ui.pick{ title = a.title, placeholder = "What to do", confirm = "Do it", items = actions }
       if what == "show" then
         show(ctx, id)
+      elseif what == "fix" then
+        local session = a.fixSession
+        if type(session) ~= "string" then
+          local r = call({ "fix", id }, nil, 30)
+          session = r and r.session
+        end
+        if session then
+          open_session{ title = a.title, session = session, directory = a.directory }
+        end
       elseif what == "explain" then
         explain(ctx, id)
       elseif what == "toggle" then

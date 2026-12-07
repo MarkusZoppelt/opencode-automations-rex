@@ -1,5 +1,6 @@
 //! The pane's state, what keys and clicks do to it, and the work it sends off.
 
+use crate::attention::{self, Kind, Need, Run};
 use crate::data::{self, Api, Automation, Health, Note, Notes, BRIEF};
 use ratatui::layout::Rect;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -10,13 +11,22 @@ use std::time::Instant;
 pub enum Page {
     Overview,
     List,
+    Schedule,
 }
 
 impl Page {
+    pub const EACH: [(Page, &'static str); 3] = [(Page::Overview, "Overview"), (Page::List, "Automations"), (Page::Schedule, "Schedule")];
+
+    fn step(self, by: usize) -> Page {
+        let i = Page::EACH.iter().position(|p| p.0 == self).unwrap_or(0);
+        Page::EACH[(i + by) % Page::EACH.len()].0
+    }
+
     pub fn parse(s: &str) -> Option<Page> {
         match s.to_ascii_lowercase().as_str() {
             "overview" | "dashboard" | "home" => Some(Page::Overview),
             "list" | "automations" | "all" => Some(Page::List),
+            "schedule" | "timeline" => Some(Page::Schedule),
             _ => None,
         }
     }
@@ -68,6 +78,10 @@ pub enum Hit {
     /// A row on the dashboard: show it in the list.
     Show(String),
     Button(Button),
+    /// Fix it, or open the session that waits for an answer or is fixing it.
+    Act(String),
+    /// Hide the problem until it runs again.
+    Dismiss(String),
     /// The timeline's span: a day, or a week.
     Week(bool),
 }
@@ -76,6 +90,7 @@ pub enum Hit {
 pub enum Button {
     Toggle,
     Explain,
+    Act,
     Session,
     Copy,
     Delete,
@@ -90,6 +105,8 @@ pub enum Msg {
     Changed { id: String, what: &'static str, result: Result<(), String> },
     Explained { id: String, version: f64, result: Result<String, String> },
     Briefed(Result<String, String>),
+    Checked(Result<(HashMap<String, Run>, usize), String>),
+    Fixing { id: String, result: Result<String, String> },
     Session { id: String, title: Option<String> },
 }
 
@@ -133,6 +150,18 @@ pub struct App {
     /// Drawings, when the terminal can show them.
     pub gfx: Option<crate::gfx::Gfx>,
     pub week: bool,
+    /// How the sessions behind the automations are doing, and when that was read.
+    pub runs: HashMap<String, Run>,
+    pub checked_at: Option<f64>,
+    /// Sessions that couldn't be read.
+    pub unread: usize,
+    checking: bool,
+    last_check: Option<Instant>,
+    /// Fixes being started.
+    pub starting: HashSet<String>,
+    /// The problem the dashboard's keys act on, and whether to scroll to it.
+    pub need: Option<String>,
+    pub follow: bool,
     /// Desktop notifications to send: title and body.
     pub notices: Vec<(String, String)>,
 }
@@ -176,12 +205,20 @@ impl App {
             tick: 0,
             gfx: None,
             week: false,
+            runs: HashMap::new(),
+            checked_at: None,
+            unread: 0,
+            checking: false,
+            last_check: None,
+            starting: HashSet::new(),
+            need: None,
+            follow: false,
             notices: vec![],
         }
     }
 
     pub fn busy(&self) -> bool {
-        self.loading || !self.thinking.is_empty()
+        self.loading || !self.thinking.is_empty() || !self.starting.is_empty()
     }
 
     pub fn say(&mut self, msg: impl Into<String>, bad: bool) {
@@ -209,6 +246,65 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(Msg::Listed(api.list().map_err(|e| format!("{e:#}"))));
         });
+    }
+
+    /// Looks at the sessions behind the automations, at most every twenty seconds.
+    fn check(&mut self) {
+        if self.checking || self.last_check.is_some_and(|t| t.elapsed().as_secs() < 20) {
+            return;
+        }
+        self.checking = true;
+        self.last_check = Some(Instant::now());
+        let ids = attention::sessions(&self.items, &self.notes, data::now_ms());
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Checked(api.check(ids).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// What needs you, most pressing first.
+    pub fn needs(&self) -> Vec<Need> {
+        attention::needs(&self.items, &self.runs, &self.notes, self.checked_at, data::now_ms())
+    }
+
+    fn need_of(&self, id: &str) -> Option<Need> {
+        self.needs().into_iter().find(|n| n.id == id)
+    }
+
+    /// The problem the dashboard's keys act on.
+    pub fn need_selected(&self, needs: &[Need]) -> Option<String> {
+        needs.iter().find(|n| Some(&n.id) == self.need.as_ref()).or(needs.first()).map(|n| n.id.clone())
+    }
+
+    /// Opens the session that waits for you or is on it, or starts one that fixes it.
+    pub fn act(&mut self, id: &str) {
+        let (Some(a), Some(n)) = (self.get(id).cloned(), self.need_of(id)) else {
+            self.say("Nothing to fix here.", false);
+            return;
+        };
+        if let Some(ses) = n.session() {
+            self.open_tab(&a.name, &a.directory, ses);
+            return;
+        }
+        if !self.starting.insert(a.id.clone()) {
+            return;
+        }
+        self.say(format!("Starting OpenCode on “{}”…", a.name), false);
+        let (api, tx) = (self.api.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let result = api.start_fix(&a, &n.why).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Fixing { id: a.id, result });
+        });
+    }
+
+    pub fn dismiss(&mut self, id: &str) {
+        let (Some(last), Some(n)) = (self.get(id).map(|a| a.last_run_at.unwrap_or(0.0)), self.need_of(id)) else { return };
+        if n.waiting() {
+            self.say("It's waiting for your answer.", false);
+            return;
+        }
+        self.notes.dismiss(id, last);
+        self.say(format!("Dismissed “{}” until it runs again", n.name), false);
     }
 
     pub fn toggle(&mut self, id: &str) {
@@ -279,10 +375,19 @@ impl App {
             self.say("This automation has no session.", true);
             return;
         };
+        let (name, dir) = (a.name.clone(), a.directory.clone());
+        self.open_tab(&name, &dir, &ses);
+    }
+
+    fn open_tab(&mut self, name: &str, dir: &str, ses: &str) {
+        if self.api.demo {
+            self.say(format!("The demo would open {ses}"), false);
+            return;
+        }
         let rex = std::env::var("REX_BIN_DIR").map(|d| format!("{d}/rex")).unwrap_or_else(|_| "rex".into());
-        let label: String = a.name.chars().take(24).collect();
+        let label: String = name.chars().take(24).collect();
         let r = std::process::Command::new(rex)
-            .args(["window", "new", &label, "-c", &a.directory, "--", &self.api.opencode, "--session", &ses, &a.directory])
+            .args(["window", "new", &label, "-c", dir, "--", &self.api.opencode, "--session", ses, dir])
             .stdin(std::process::Stdio::null())
             .output();
         match r {
@@ -333,6 +438,38 @@ impl App {
                 self.items = list;
                 self.unseen.retain(|id| self.items.iter().any(|a| &a.id == id));
                 self.keep_selection();
+                self.check();
+            }
+            Msg::Checked(result) => {
+                self.checking = false;
+                match result {
+                    Ok((runs, unread)) => {
+                        let before = self.checked_at.map(|_| self.needs());
+                        (self.runs, self.unread, self.checked_at) = (runs, unread, Some(data::now_ms()));
+                        // Failed runs are announced as they run; this is about their agents.
+                        for n in before.map(|b| (b, self.needs())).into_iter().flat_map(|(b, now)| {
+                            now.into_iter().filter(move |n| !b.iter().any(|o| o.id == n.id && o.kind == n.kind && o.waiting() == n.waiting()))
+                        }) {
+                            if n.waiting() || n.kind == Kind::AgentFailed {
+                                self.notices.push((format!("{}: {}", n.name, n.tag), n.why));
+                            }
+                        }
+                    }
+                    Err(_) => self.unread = self.unread.max(1),
+                }
+            }
+            Msg::Fixing { id, result } => {
+                self.starting.remove(&id);
+                match result {
+                    Ok(ses) => {
+                        self.notes.put_fix(&id, &ses);
+                        if let Some(a) = self.get(&id).cloned() {
+                            self.open_tab(&a.name, &a.directory, &ses);
+                        }
+                        self.last_check = None;
+                    }
+                    Err(e) => self.say(format!("Couldn't start the fix: {e}"), true),
+                }
             }
             Msg::Listed(Err(e)) => {
                 self.loading = false;
@@ -480,6 +617,11 @@ impl App {
                     self.explain(&id)
                 }
             }
+            Button::Act => {
+                if let Some(id) = sel {
+                    self.act(&id)
+                }
+            }
             Button::Session => {
                 if let Some(id) = sel {
                     self.open_session(&id)
@@ -496,9 +638,22 @@ impl App {
                 }
             }
             Button::Brief => self.brief(),
-            Button::Refresh => self.fetch(),
+            Button::Refresh => self.refresh(),
             Button::Back => self.detail_open = false,
         }
+    }
+
+    /// Reads everything again now, sessions included.
+    pub fn refresh(&mut self) {
+        self.last_check = None;
+        self.fetch();
+    }
+
+    fn step_need(&mut self, by: isize) {
+        let needs = self.needs();
+        let i = self.need_selected(&needs).and_then(|id| needs.iter().position(|n| n.id == id)).unwrap_or(0) as isize;
+        self.need = needs.get((i + by).clamp(0, needs.len().saturating_sub(1) as isize) as usize).map(|n| n.id.clone());
+        self.follow = true;
     }
 
     pub fn hit(&mut self, h: Hit) {
@@ -519,6 +674,8 @@ impl App {
             }
             Hit::Button(b) => self.press(b),
             Hit::Week(w) => self.week = w,
+            Hit::Act(id) => self.act(&id),
+            Hit::Dismiss(id) => self.dismiss(&id),
         }
     }
 
@@ -561,6 +718,9 @@ impl App {
             return;
         }
         let list = self.page == Page::List && !self.glance;
+        let over = self.glance || self.page == Page::Overview;
+        let needs = if over { self.needs() } else { vec![] };
+        let need = self.need_selected(&needs);
         let half = (self.body_rect.height as usize / 2).max(1);
         match code {
             K::Char('q') => {
@@ -576,18 +736,18 @@ impl App {
                 } else if !self.query.is_empty() {
                     self.query.clear();
                     self.keep_selection();
-                } else if self.page == Page::List {
+                } else {
                     self.page = Page::Overview;
                 }
             }
-            K::Tab | K::BackTab if !self.glance => {
-                self.page = if self.page == Page::Overview { Page::List } else { Page::Overview };
-            }
+            K::Tab if !self.glance => self.page = self.page.step(1),
+            K::BackTab if !self.glance => self.page = self.page.step(2),
             K::Char('1') if !self.glance => self.page = Page::Overview,
             K::Char('2') if !self.glance => self.page = Page::List,
-            K::Char('r') => self.fetch(),
-            K::Char('b') if !list => self.brief(),
-            K::Char('w') if !list => self.week = !self.week,
+            K::Char('3') if !self.glance => self.page = Page::Schedule,
+            K::Char('r') => self.refresh(),
+            K::Char('b') if over => self.brief(),
+            K::Char('w') if self.page == Page::Schedule => self.week = !self.week,
             K::Char('j') | K::Down if list => self.step(1),
             K::Char('k') | K::Up if list => self.step(-1),
             K::Char('g') | K::Home if list => {
@@ -608,10 +768,18 @@ impl App {
             K::Char('/') if list => self.typing = true,
             K::Char('p') if list => self.press(Button::Toggle),
             K::Char('s') | K::Char('e') if list => self.press(Button::Explain),
+            K::Char('F') if list => self.press(Button::Act),
             K::Char('o') if list => self.press(Button::Session),
             K::Char('c') if list => self.press(Button::Copy),
             K::Char('x') | K::Delete if list => self.press(Button::Delete),
-            // The dashboard scrolls.
+            // The dashboard's keys act on the problem that's selected; without one it scrolls.
+            K::Char('j') | K::Down if needs.len() > 1 => self.step_need(1),
+            K::Char('k') | K::Up if needs.len() > 1 => self.step_need(-1),
+            K::Char('f') | K::Char('F') if need.is_some() => self.act(&need.unwrap()),
+            K::Char('d') if need.is_some() => self.dismiss(&need.unwrap()),
+            K::Enter if need.is_some() && !self.glance => {
+                self.show(&need.unwrap());
+            }
             K::Char('j') | K::Down => self.over_off += 1,
             K::Char('k') | K::Up => self.over_off = self.over_off.saturating_sub(1),
             K::PageDown | K::Char(' ') => self.over_off += half,

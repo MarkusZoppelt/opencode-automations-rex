@@ -1,9 +1,11 @@
 //! Made-up automations, sessions and summaries, for screenshots and for trying the pane without
 //! OpenCode. Nothing here comes from a real setup.
 
+use crate::attention::{Run, Waiting};
 use crate::data::Automation;
 use crate::sys;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 
 const HOUR: f64 = 3_600_000.0;
 const DAY: f64 = 24.0 * HOUR;
@@ -79,7 +81,7 @@ pub fn automations(now: f64) -> Vec<Automation> {
             "trigger": { "type": "cron", "cron": "0 7 * * 1-5" }, "tz": "",
             "action": { "type": "prompt", "prompt": "Go through open Dependabot pull requests on my repositories. Approve and queue the ones whose checks are green and whose diff only touches lockfiles or versions. For red ones, read the failing logs and leave a short comment saying what broke. Never merge anything with failing checks.", "to": { "subagent": "general" } },
             "status": "active", "nextDueAt": janitor, "runCount": 9,
-            "lastRunAt": janitor - DAY, "lastOutcome": "fired", "lastOutput": "Started a general subagent",
+            "lastRunAt": janitor - DAY, "lastOutcome": "fired", "lastOutput": "Started subagent ses_demo05run",
             "time": { "created": now - 14.0 * DAY, "updated": janitor - DAY }
         }),
         json!({
@@ -119,6 +121,12 @@ pub fn automations(now: f64) -> Vec<Automation> {
         }),
     ];
     list.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect()
+}
+
+/// How the sessions behind them are doing: the janitor waits for an answer.
+pub fn runs() -> HashMap<String, Run> {
+    let waiting = Some(Waiting { permission: true, what: "Asks for permission: gh pr merge 214 --squash".into() });
+    HashMap::from([("ses_demo05run".to_string(), Run { running: true, waiting, ..Run::default() })])
 }
 
 pub fn session_title(id: &str) -> Option<String> {

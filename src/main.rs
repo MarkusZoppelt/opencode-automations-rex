@@ -1,9 +1,10 @@
 //! automations-rex: your OpenCode automations as a Rex pane.
 //!
-//!   automations-rex [--page overview|list] [--select ID] [--explain] [--brief] [--glance]
+//!   automations-rex [--page overview|list|schedule] [--select ID] [--explain] [--brief] [--glance]
 //!                   [--opencode PATH] [--model PROVIDER/MODEL#VARIANT] [--demo]
 //!   automations-rex summary              JSON for Rex's palette
 //!   automations-rex pause|resume|toggle ID
+//!   automations-rex fix ID               start an OpenCode session that fixes it
 //!   automations-rex send COMMAND...      select ID | page NAME | filter NAME | explain ID | brief | refresh | ping
 //!   automations-rex --snap [--size WxH] [--ansi]  print one frame, for checking a screen
 //!
@@ -11,6 +12,7 @@
 
 mod app;
 mod art;
+mod attention;
 mod data;
 mod demo;
 mod gfx;
@@ -20,6 +22,7 @@ mod ui;
 
 use anyhow::{bail, Context, Result};
 use app::{App, Filter, Msg, Page};
+use attention::Kind;
 use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEventKind};
 use crossterm::{execute, terminal};
 use data::{Api, ModelRef};
@@ -199,7 +202,8 @@ fn main() -> Result<()> {
                 }
             }
             let list = api(&a)?.list()?;
-            println!("{}", summary(&list, data::now_ms()));
+            let needs = attention::needs(&list, &HashMap::new(), &data::Notes::load(), None, data::now_ms());
+            println!("{}", summary(&list, &needs, data::now_ms()));
             Ok(())
         }
         Some("explain") => {
@@ -305,6 +309,30 @@ fn main() -> Result<()> {
             println!("{}", json!({ "id": made.id, "session": session, "when": made.when() }));
             Ok(())
         }
+        Some("fix") => {
+            // Starts a session that fixes it, and says which.
+            argv.next();
+            let id = argv.next().context("which automation? pass its id")?;
+            let a = parse(argv)?;
+            let api = api(&a)?;
+            let auto = api.get(&id)?;
+            let mut notes = if a.demo { data::Notes::memory() } else { data::Notes::load() };
+            let list = [auto];
+            let (runs, _) = api.check(attention::sessions(&list, &notes, data::now_ms()))?;
+            let needs = attention::needs(&list, &runs, &notes, Some(data::now_ms()), data::now_ms());
+            let need = needs.first().context("nothing to fix: it's doing fine")?;
+            let session = match need.session() {
+                Some(s) => s.to_string(),
+                None => {
+                    let s = api.start_fix(&list[0], &need.why)?;
+                    notes.put_fix(&id, &s);
+                    let _ = send("notes");
+                    s
+                }
+            };
+            println!("{}", json!({ "id": id, "session": session, "directory": list[0].directory }));
+            Ok(())
+        }
         Some("delete") => {
             argv.next();
             let id = argv.next().context("which automation? pass its id")?;
@@ -346,7 +374,7 @@ fn fresh_flag(argv: impl Iterator<Item = String>) -> Result<(bool, Args)> {
 }
 
 /// What Rex's palette lists.
-fn summary(list: &[data::Automation], now: f64) -> serde_json::Value {
+fn summary(list: &[data::Automation], needs: &[attention::Need], now: f64) -> serde_json::Value {
     let mut list: Vec<&data::Automation> = list.iter().collect();
     list.sort_by_key(|a| (a.status != "active", a.next_due_at.map(|n| n as i64).unwrap_or(i64::MAX)));
     let count = |s: &str| list.iter().filter(|a| a.status == s).count();
@@ -356,7 +384,9 @@ fn summary(list: &[data::Automation], now: f64) -> serde_json::Value {
         "done": count("done"),
         "failing": list.iter().filter(|a| a.failed() && a.status != "done").count(),
         "items": list.iter().map(|a| {
+            let need = needs.iter().find(|n| n.id == a.id);
             let detail = match a.status.as_str() {
+                _ if need.is_some() => need.map(|n| n.tag.clone()).unwrap_or_default(),
                 "active" if a.failed() => "failing".to_string(),
                 "active" => a.next_due_at.map(|n| data::rel(n, now)).unwrap_or_default(),
                 s => s.to_string(),
@@ -367,6 +397,9 @@ fn summary(list: &[data::Automation], now: f64) -> serde_json::Value {
                 "subtitle": format!("{} · {}", a.when(), a.project()),
                 "detail": detail,
                 "status": a.status,
+                "fix": need.map(|n| n.action()),
+                "why": need.map(|n| n.why.as_str()),
+                "fixSession": need.and_then(|n| n.session()),
                 "kind": a.kind(),
                 "session": a.session_id,
                 "directory": a.directory,
@@ -398,6 +431,8 @@ fn clean(t: &str, max: usize) -> String {
 #[derive(Clone, PartialEq)]
 struct Record {
     state: &'static str,
+    /// What a blocked one waits for.
+    kind: Option<&'static str>,
     title: Option<String>,
     msg: String,
 }
@@ -412,28 +447,34 @@ impl Reporter {
         let now = data::now_ms();
         let mut w = HashMap::new();
         let root = if let Some(e) = &app.error {
-            Record { state: "error", title: None, msg: clean(&format!("Can't reach OpenCode: {e}"), 300) }
+            Record { state: "error", kind: None, title: None, msg: clean(&format!("Can't reach OpenCode: {e}"), 300) }
         } else if !app.thinking.is_empty() {
-            Record { state: "working", title: None, msg: format!("{} is writing a summary", app.api.model.label()) }
+            Record { state: "working", kind: None, title: None, msg: format!("{} is writing a summary", app.api.model.label()) }
         } else if !app.loaded {
-            Record { state: "working", title: None, msg: "Loading automations".into() }
+            Record { state: "working", kind: None, title: None, msg: "Loading automations".into() }
         } else {
             let active = app.count(Filter::Active);
             let msg = match app.next_up() {
                 Some(a) => format!("{active} active · next: {} {}", a.name, data::rel(a.next_due_at.unwrap_or(now), now)),
                 None => format!("{active} active · nothing scheduled"),
             };
-            Record { state: "idle", title: None, msg: clean(&msg, 300) }
+            Record { state: "idle", kind: None, title: None, msg: clean(&msg, 300) }
         };
         w.insert(String::new(), root);
+        let needs = app.needs();
         for a in &app.items {
-            if a.failed() && a.status != "done" {
-                let why = a.last_output.as_deref().and_then(|o| o.lines().find(|l| !l.trim().is_empty())).unwrap_or("The last run failed");
-                w.insert(a.id.clone(), Record { state: "error", title: Some(clean(&a.name, 150)), msg: clean(why, 300) });
+            if let Some(n) = needs.iter().find(|n| n.id == a.id) {
+                let (state, kind) = match n.kind {
+                    Kind::Permission => ("blocked", Some("permission")),
+                    _ if n.waiting() => ("blocked", Some("question")),
+                    _ if n.in_hand() => ("working", None),
+                    _ => ("error", None),
+                };
+                w.insert(a.id.clone(), Record { state, kind, title: Some(clean(&a.name, 150)), msg: clean(&n.why, 300) });
             } else if app.unseen.contains(&a.id) {
                 let when = a.last_run_at.map(data::abs).unwrap_or_default();
                 let out = a.last_output.as_deref().and_then(|o| o.lines().find(|l| !l.trim().is_empty())).map(|l| format!(": {l}")).unwrap_or_default();
-                w.insert(a.id.clone(), Record { state: "done", title: Some(clean(&a.name, 150)), msg: clean(&format!("Ran {when}{out}"), 300) });
+                w.insert(a.id.clone(), Record { state: "done", kind: None, title: Some(clean(&a.name, 150)), msg: clean(&format!("Ran {when}{out}"), 300) });
             }
         }
         w
@@ -461,6 +502,9 @@ impl Reporter {
                 seq += ":app=opencode-automations";
             } else {
                 seq += &format!(":id={id}");
+            }
+            if let Some(k) = r.kind {
+                seq += &format!(":kind={k}");
             }
             if let Some(t) = &r.title {
                 seq += &format!(":title={}", b64(t));
@@ -506,6 +550,16 @@ fn run(a: Args) -> Result<()> {
         // One frame, as text, from live data.
         let list = app.api.list()?;
         app.receive(Msg::Listed(Ok(list)));
+        // The frame shows a finished look at the sessions, not one under way.
+        while app.checked_at.is_none() {
+            match rx.recv_timeout(Duration::from_secs(20))? {
+                m @ Msg::Checked(Err(_)) => {
+                    app.receive(m);
+                    break;
+                }
+                m => app.receive(m),
+            }
+        }
         if let Some(id) = &a.select {
             app.show(id);
         }
@@ -517,7 +571,9 @@ fn run(a: Args) -> Result<()> {
             // What the summaries would say, already written.
             let now = data::now_ms();
             let label = app.api.model.label();
-            app.notes.put(data::BRIEF, data::Note { text: demo::BRIEFING.into(), at: now - 120_000.0, model: label.clone(), version: 0.0 });
+            if a.brief {
+                app.notes.put(data::BRIEF, data::Note { text: demo::BRIEFING.into(), at: now - 120_000.0, model: label.clone(), version: 0.0 });
+            }
             for x in app.items.clone() {
                 app.notes.put(&x.id, data::Note { text: demo::explain(&x.id), at: now - 60_000.0, model: label.clone(), version: x.time.updated });
             }
@@ -858,7 +914,7 @@ fn serve(app: &mut App, mut stream: UnixStream) {
         "ping" => "pong".to_string(),
         "summary" => {
             if app.loaded {
-                summary(&app.items, data::now_ms()).to_string()
+                summary(&app.items, &app.needs(), data::now_ms()).to_string()
             } else {
                 String::new()
             }
@@ -899,7 +955,7 @@ fn serve(app: &mut App, mut stream: UnixStream) {
             None => format!("no filter {arg}"),
         },
         "refresh" => {
-            app.fetch();
+            app.refresh();
             "ok".into()
         }
         "notes" => {

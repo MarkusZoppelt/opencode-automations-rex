@@ -1,69 +1,26 @@
-//! The drawn parts: the next run and the counts, the timeline, an automation's name. Sizes are
+//! The drawn parts: whether anything needs you, the timeline, an automation's name. Sizes are
 //! in points, a sixteenth of a terminal row, so the drawings scale with the pane's font, and the
 //! layouts change with the pane's width.
 
 use crate::gfx::{Canvas, Fonts, Rgb, Theme, M};
 use crate::sys;
 
+/// The one thing to know: whether anything needs you.
 pub struct Hero {
-    /// "Next run · today 21:58".
-    pub label: String,
-    /// "in 5h 40m".
+    /// "2 need you", "All clear".
     pub big: String,
-    pub name: String,
-    /// Number, word, colour.
-    pub counts: Vec<(String, &'static str, Rgb)>,
+    pub color: Rgb,
+    pub line: String,
 }
 
-/// How a hero `cols` wide is laid out: the counts beside the next run, or beneath it.
-#[derive(Clone, Copy)]
-pub struct HeroLayout {
-    /// Where the counts start, in columns, and how wide each one is.
-    pub split: u16,
-    pub col_w: u16,
-    pub beside: bool,
-    pub rows: u16,
-}
+pub const HERO_ROWS: u16 = 3;
 
-pub fn hero_layout(cols: u16, n: u16) -> HeroLayout {
-    let n = n.max(1);
-    if cols >= 76 {
-        let split = (cols * 46 / 100).max(34);
-        HeroLayout { split, col_w: (cols - split - 1) / n, beside: true, rows: 4 }
-    } else {
-        HeroLayout { split: 2, col_w: cols.saturating_sub(4) / n, beside: false, rows: 7 }
-    }
-}
-
-pub fn hero(f: &mut Fonts, th: &Theme, m: M, cols: u16, h: &Hero, l: HeroLayout) -> Canvas {
-    let mut c = m.canvas(cols, l.rows, th.bg);
-    let (w, hh) = (c.w as f32, c.h as f32);
-    let (pt, cw, ch) = (m.pt(), m.cw as f32, m.ch as f32);
-    c.rrect(0.0, 0.0, w, hh, pt * 9.0, th.card, 1.0);
-    let pad = cw * 2.0;
-    let band = 4.0 * ch;
-    let left_w = if l.beside { l.split as f32 * cw - pad * 2.0 } else { w - pad * 2.0 };
-    let big = if left_w < 26.0 * cw { 24.0 * pt } else { 30.0 * pt };
-
-    c.text(f, 10.5 * pt, pad, band * 0.27, th.muted, &f.fit(10.5 * pt, &h.label, left_w));
-    c.text(f, big, pad - pt, band * 0.67, th.accent, &f.fit(big, &h.big, left_w));
-    c.text(f, 13.5 * pt, pad, band * 0.89, th.fg, &f.fit(13.5 * pt, &h.name, left_w));
-
-    let (top, x0) = if l.beside {
-        let x = l.split as f32 * cw;
-        c.rect(x - cw, band * 0.2, (pt * 0.6).max(1.0), band * 0.6, th.rule, 1.0);
-        (0.0, x)
-    } else {
-        c.rect(pad, band + ch * 0.25, w - pad * 2.0, (pt * 0.6).max(1.0), th.rule, 1.0);
-        (band - ch * 0.6, pad)
-    };
-    let num = if l.beside { 26.0 * pt } else { 20.0 * pt };
-    for (i, (n, word, col)) in h.counts.iter().enumerate() {
-        let cx = x0 + (i as u16 * l.col_w) as f32 * cw;
-        let colw = l.col_w as f32 * cw - pt * 4.0;
-        c.text(f, num, cx, top + band * 0.62, *col, &f.fit(num, n, colw));
-        c.text(f, 10.5 * pt, cx + pt, top + band * 0.84, th.muted, &f.fit(10.5 * pt, word, colw));
-    }
+pub fn hero(f: &mut Fonts, th: &Theme, m: M, cols: u16, h: &Hero) -> Canvas {
+    let mut c = m.canvas(cols, HERO_ROWS, th.bg);
+    let (w, hh, pt) = (c.w as f32, c.h as f32, m.pt());
+    let big = if cols < 50 { 23.0 * pt } else { 28.0 * pt };
+    c.text(f, big, 0.0, hh * 0.52, h.color, &f.fit(big, &h.big, w));
+    c.text(f, 12.5 * pt, pt, hh * 0.88, th.muted, &f.fit(12.5 * pt, &h.line, w));
     c
 }
 
