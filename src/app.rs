@@ -424,8 +424,12 @@ impl App {
                 if let Some(prev) = &self.prev_runs {
                     for a in &list {
                         if prev.get(&a.id).is_some_and(|n| a.run_count > *n) {
-                            self.unseen.insert(a.id.clone());
                             let line = a.last_output.as_deref().and_then(|o| o.lines().map(str::trim).find(|l| !l.is_empty())).map(String::from);
+                            // It went well and had nothing to say.
+                            if line.is_none() && !a.failed() {
+                                continue;
+                            }
+                            self.unseen.insert(a.id.clone());
                             let (title, body) = if a.failed() {
                                 (format!("{} failed", a.name), line.unwrap_or_else(|| "The run failed. Open the dashboard for the output.".into()))
                             } else {

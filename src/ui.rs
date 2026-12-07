@@ -494,7 +494,7 @@ fn overview(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> (Doc,
     }
 
     // What's next, briefly.
-    next_up(app, &mut d, inner, m, now, 3);
+    next_up(app, &mut d, inner, m, now, 3, true);
 
     // The briefing, while it's fresh.
     let note = app.note(BRIEF).filter(|n| now - n.at < 6.0 * 3_600_000.0);
@@ -541,7 +541,7 @@ fn schedule(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> Doc {
     d.blank();
     match gfx.filter(|g| g.m.is_some() && inner >= 36) {
         Some(g) => timeline_section(app, g, &mut d, inner as u16, m, now, app.week),
-        None => next_up(app, &mut d, inner, m, now, 20),
+        None => next_up(app, &mut d, inner, m, now, 20, false),
     }
     let mut ran: Vec<&Automation> = app.items.iter().filter(|a| a.last_run_at.is_some_and(|l| l > now - 2.0 * 86_400_000.0)).collect();
     ran.sort_by(|a, b| b.last_run_at.partial_cmp(&a.last_run_at).unwrap());
@@ -561,10 +561,17 @@ fn schedule(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> Doc {
     d
 }
 
-/// The next runs, as terminal text.
-fn next_up(app: &App, d: &mut Doc, inner: usize, m: u16, now: f64, max: usize) {
+/// The next runs, as terminal text. With `quiet`, without those that run hourly or more often: they
+/// would always be next.
+fn next_up(app: &App, d: &mut Doc, inner: usize, m: u16, now: f64, max: usize, quiet: bool) {
     let mut up: Vec<&Automation> = app.items.iter().filter(|a| a.status == "active" && a.next_due_at.is_some()).collect();
     up.sort_by(|a, b| a.next_due_at.partial_cmp(&b.next_due_at).unwrap());
+    if quiet {
+        let often = |a: &Automation| sched::upcoming(a, now, now + 86_400_000.0, 24).len() >= 23;
+        if up.iter().any(|a| !often(a)) {
+            up.retain(|a| !often(a));
+        }
+    }
     d.section(m, "Next up", vec![]);
     if up.is_empty() {
         d.text(m, inner, "Nothing scheduled.", dim());
