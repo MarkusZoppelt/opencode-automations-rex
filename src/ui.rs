@@ -13,6 +13,9 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+mod phone;
+use phone::{tap, Look};
+
 const ACCENT: Color = Color::Cyan;
 const OK: Color = Color::Green;
 const WARN: Color = Color::Yellow;
@@ -269,6 +272,15 @@ fn draw_with(f: &mut Frame, app: &mut App, mut gfx: Option<&mut Gfx>) {
     let area = f.area();
     let now = data::now_ms();
     app.hits.clear();
+    if area.width < 12 || area.height < 5 {
+        // No room for anything.
+        return;
+    }
+    app.compact = area.width < phone::BELOW;
+    if app.compact {
+        app.wide = false;
+        return phone::draw(f, app, gfx, now);
+    }
     let m: u16 = if area.width >= 70 { 2 } else { 1 };
     let spin = SPIN[app.tick % SPIN.len()];
 
@@ -390,18 +402,8 @@ fn draw_with(f: &mut Frame, app: &mut App, mut gfx: Option<&mut Gfx>) {
 // ---------------------------------------------------------------------------------------------
 // The dashboard.
 
-/// Whether anything needs you, what and why with a button each, then what's next. The rest is on
-/// the other pages. Also returns the rows of the selected problem.
-fn overview(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> (Doc, Option<(usize, usize)>) {
-    let mut d = Doc::default();
-    let inner = (w.saturating_sub(m * 2 + 1) as usize).min(110);
-    let spin = SPIN[app.tick % SPIN.len()];
-    let needs = app.needs();
-    let sel = app.need_selected(&needs);
-    let mut sel_rows = None;
-    d.blank();
-
-    // The headline.
+/// Whether anything needs you, in a few words.
+fn headline(app: &App, gfx: Option<&mut Gfx>, d: &mut Doc, needs: &[Need], m: u16, inner: usize) {
     let yours = needs.iter().filter(|n| !n.in_hand()).count();
     let fixing = needs.len() - yours;
     let (big, color) = match (yours, fixing) {
@@ -443,6 +445,20 @@ fn overview(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> (Doc,
         }
     }
     d.blank();
+}
+
+/// Whether anything needs you, what and why with a button each, then what's next. The rest is on
+/// the other pages. Also returns the rows of the selected problem.
+fn overview(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> (Doc, Option<(usize, usize)>) {
+    let mut d = Doc::default();
+    let inner = (w.saturating_sub(m * 2 + 1) as usize).min(110);
+    let spin = SPIN[app.tick % SPIN.len()];
+    let needs = app.needs();
+    let sel = app.need_selected(&needs);
+    let mut sel_rows = None;
+    d.blank();
+
+    headline(app, gfx, &mut d, &needs, m, inner);
 
     // Each problem.
     for n in &needs {
@@ -561,9 +577,9 @@ fn schedule(app: &App, gfx: Option<&mut Gfx>, w: u16, m: u16, now: f64) -> Doc {
     d
 }
 
-/// The next runs, as terminal text. With `quiet`, without those that run hourly or more often: they
-/// would always be next.
-fn next_up(app: &App, d: &mut Doc, inner: usize, m: u16, now: f64, max: usize, quiet: bool) {
+/// What runs next. With `quiet`, without those that run hourly or more often: they would always be
+/// next.
+fn coming(app: &App, now: f64, quiet: bool) -> Vec<&Automation> {
     let mut up: Vec<&Automation> = app.items.iter().filter(|a| a.status == "active" && a.next_due_at.is_some()).collect();
     up.sort_by(|a, b| a.next_due_at.partial_cmp(&b.next_due_at).unwrap());
     if quiet {
@@ -572,6 +588,12 @@ fn next_up(app: &App, d: &mut Doc, inner: usize, m: u16, now: f64, max: usize, q
             up.retain(|a| !often(a));
         }
     }
+    up
+}
+
+/// The next runs, as terminal text.
+fn next_up(app: &App, d: &mut Doc, inner: usize, m: u16, now: f64, max: usize, quiet: bool) {
+    let up = coming(app, now, quiet);
     d.section(m, "Next up", vec![]);
     if up.is_empty() {
         d.text(m, inner, "Nothing scheduled.", dim());
@@ -621,7 +643,9 @@ fn timeline_section(app: &App, g: &mut Gfx, d: &mut Doc, cols: u16, m: u16, now:
         (s("  ·  ", dim()), None),
         (s("7 days", if week { bold() } else { dim() }), Some(Hit::Week(true))),
     ];
-    d.parts(m, head);
+    if !app.compact {
+        d.parts(m, head);
+    }
     if lanes.is_empty() {
         d.text(m, cols as usize, "Nothing runs in this window.", dim());
     } else {
@@ -786,10 +810,19 @@ fn detail(app: &App, mut gfx: Option<&mut Gfx>, a: &Automation, w: u16, x: u16, 
     let inner = (w.saturating_sub(x + 2) as usize).min(120);
     let spin = SPIN[app.tick % SPIN.len()];
     if !app.wide {
+        if app.compact {
+            d.blank();
+        }
+        let row = d.lines.len();
         d.parts(x, vec![(s("‹ Back", fg(ACCENT)), Some(Hit::Button(Button::Back)))]);
+        if app.compact {
+            for r in row - 1..row + 2 {
+                d.hits.push((r, 0, w / 2, Hit::Button(Button::Back)));
+            }
+        }
     }
     d.blank();
-    let drawn = gfx.as_deref_mut().filter(|g| g.m.is_some()).and_then(|g| {
+    let drawn = gfx.as_deref_mut().filter(|g| g.m.is_some() && !app.compact).and_then(|g| {
         let th = g.th;
         let pill = match a.health() {
             Health::Failing => ("Failing", th.bad),
@@ -846,6 +879,19 @@ fn detail(app: &App, mut gfx: Option<&mut Gfx>, a: &Automation, w: u16, x: u16, 
     }
     buttons.push(("Copy ID".into(), Button::Copy, false));
     buttons.push(("Delete".into(), Button::Delete, true));
+    if app.compact {
+        // The one that helps across the pane, the rest two to a row, and Delete out of reach below.
+        let (main, rest): (Vec<_>, Vec<_>) = buttons.drain(..).filter(|b| !matches!(b.1, Button::Copy | Button::Delete)).partition(|b| b.1 == Button::Act);
+        for (label, b, _) in main {
+            let label = if app.starting.contains(&a.id) { "Starting…".into() } else { label };
+            phone::buttons(&mut d, gfx.as_deref_mut(), x, inner as u16, "main", vec![tap(label, Look::Main, 1, Hit::Button(b))]);
+        }
+        let rest: Vec<(String, Button)> = rest.into_iter().map(|(l, b, _)| (if b == Button::Explain && app.thinking.contains(&a.id) { "Explaining…".into() } else { l }, b)).collect();
+        for (i, pair) in rest.chunks(2).enumerate() {
+            let taps = pair.iter().map(|(l, b)| tap(l.clone(), Look::Plain, 1, Hit::Button(*b))).collect();
+            phone::buttons(&mut d, gfx.as_deref_mut(), x, inner as u16, &format!("row{i}"), taps);
+        }
+    }
     let mut line: Vec<(Span<'static>, Option<Hit>)> = vec![];
     let mut used = 0;
     for (label, b, danger) in buttons {
@@ -897,7 +943,7 @@ fn detail(app: &App, mut gfx: Option<&mut Gfx>, a: &Automation, w: u16, x: u16, 
     if let Some(e) = a.expires {
         d.field(x, inner, "Expires", vec![s(data::abs(e), Style::default()), s(format!("  {}", data::rel(e, now)), dim())]);
     }
-    if let Some(g) = gfx.filter(|g| g.m.is_some() && inner >= 40) {
+    if let Some(g) = gfx.as_deref_mut().filter(|g| g.m.is_some() && inner >= 40) {
         let q = (now / 300_000.0).floor() * 300_000.0;
         let span = 7.0 * 86_400_000.0;
         let ts = TSpan { from: q - span * 0.12, now: q, to: q + span, week: true };
@@ -968,6 +1014,10 @@ fn detail(app: &App, mut gfx: Option<&mut Gfx>, a: &Automation, w: u16, x: u16, 
         d.blank();
         d.section(x, "Saved state", vec![]);
         d.block(x, inner, &serde_json::to_string_pretty(st).unwrap_or_default(), 120);
+    }
+    if app.compact {
+        d.blank();
+        phone::buttons(&mut d, gfx, x, inner as u16, "delete", vec![tap("Delete…", Look::Danger, 1, Hit::Button(Button::Delete))]);
     }
     d.blank();
     d

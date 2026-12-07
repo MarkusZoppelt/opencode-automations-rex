@@ -204,3 +204,16 @@ pub fn title(f: &mut Fonts, th: &Theme, m: M, cols: u16, name: &str, pill: (&str
     c.text(f, ppx, px0 + pt * 7.0, f.centre(ppx, (h - ph) / 2.0, ph), pill.1, pill.0);
     c
 }
+
+/// A button, as tall as a thumb needs.
+pub fn button(f: &mut Fonts, th: &Theme, m: M, size: (u16, u16), label: &str, bg: Rgb, fg: Rgb) -> Canvas {
+    let mut c = m.canvas(size.0, size.1, th.bg);
+    let (w, h, pt) = (c.w as f32, c.h as f32, m.pt());
+    let gap = pt * 3.0;
+    c.rrect(0.0, gap, w, h - gap * 2.0, pt * 10.0, bg, 1.0);
+    let px = 14.0 * pt;
+    let label = f.fit(px, label, w - pt * 8.0);
+    let lw = f.measure(px, &label);
+    c.text(f, px, (w - lw) / 2.0, f.centre(px, 0.0, h), fg, &label);
+    c
+}

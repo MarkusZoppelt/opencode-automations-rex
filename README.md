@@ -9,7 +9,7 @@ summaries written on demand by a cheap model.
 ![Every automation by project, and one in full with its summary, its week and its code](docs/automations.png)
 
 <p>
-  <img src="docs/narrow.png" width="38%" alt="A narrow pane: the same dashboard, stacked">
+  <img src="docs/narrow.png" width="38%" alt="On a phone: big buttons, and the pages on a bar at the bottom">
   <img src="docs/light.png" width="60%" alt="The light theme, with a failing automation open">
 </p>
 
@@ -56,8 +56,10 @@ again. What you paused yourself isn't a problem, so it isn't listed.
 - **Coming back.** It reports how to start it again (OSC 7577), and the Lua module trusts exactly
   this binary, so Rex brings the dashboard back after a restart.
 
-It adapts to the pane: the list and the details side by side from 100 columns, everything stacked
-in a narrow split.
+It adapts to the pane: the list and the details side by side from 100 columns. Below 64 columns, as
+in Rex on an iPhone, it's laid out for a thumb: one column, big buttons, the pages on a bar at the
+bottom. Nothing there needs the keyboard; Rex's *Settings › Keyboard › Open Keyboard Manually* keeps
+a tap from opening it.
 
 All data comes from the running OpenCode service through `opencode api`, so the service's own
 login is used and nothing here stores a password. Summaries go through OpenCode's stateless
@@ -115,7 +117,7 @@ The running pane takes `automations-rex send select ID`, `send explain ID`, `sen
 ```sh
 automations-rex --demo --snap --png docs/wide.png --size 120x30
 automations-rex --demo --snap --png docs/automations.png --size 150x46 --select aut_demo02releasewatch
-automations-rex --demo --snap --png docs/narrow.png --size 56x36
+automations-rex --demo --snap --png docs/narrow.png --size 48x44
 automations-rex --demo --snap --png docs/light.png --light --size 110x36 --select aut_demo03linkcheck --page list
 ```
 

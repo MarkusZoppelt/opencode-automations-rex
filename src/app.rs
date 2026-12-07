@@ -82,6 +82,8 @@ pub enum Hit {
     Act(String),
     /// Hide the problem until it runs again.
     Dismiss(String),
+    /// The answer to whether to delete it.
+    Confirm(bool),
     /// The timeline's span: a day, or a week.
     Week(bool),
 }
@@ -129,6 +131,10 @@ pub struct App {
     pub over_off: usize,
     pub detail_open: bool,
     pub wide: bool,
+    /// Laid out for a phone.
+    pub compact: bool,
+    /// The page an automation was opened from.
+    back: Page,
     pub confirm: Option<(String, String)>,
     pub flash: Option<(String, Instant, bool)>,
     pub notes: Notes,
@@ -189,6 +195,8 @@ impl App {
             over_off: 0,
             detail_open: false,
             wide: true,
+            compact: false,
+            back: Page::List,
             confirm: None,
             flash: None,
             notes,
@@ -575,6 +583,7 @@ impl App {
         let i = self.sel.as_ref().and_then(|s| order.iter().position(|x| x == s)).unwrap_or(0) as isize;
         let j = (i + by).clamp(0, order.len() as isize - 1) as usize;
         self.select(Some(order[j].clone()));
+        self.follow = true;
     }
 
     pub fn show(&mut self, id: &str) -> bool {
@@ -644,8 +653,14 @@ impl App {
             }
             Button::Brief => self.brief(),
             Button::Refresh => self.refresh(),
-            Button::Back => self.detail_open = false,
+            Button::Back => self.go_back(),
         }
+    }
+
+    /// Closes the automation, back to where it was opened from.
+    fn go_back(&mut self) {
+        self.detail_open = false;
+        self.page = std::mem::replace(&mut self.back, Page::List);
     }
 
     /// Reads everything again now, sessions included.
@@ -663,10 +678,30 @@ impl App {
 
     pub fn hit(&mut self, h: Hit) {
         match h {
-            Hit::Tab(p) => self.page = p,
+            Hit::Tab(p) => {
+                // Like tapping a tab again on a phone: back to its start.
+                if self.compact {
+                    self.detail_open = false;
+                    self.back = Page::List;
+                    if self.page == p {
+                        (self.over_off, self.list_off) = (0, 0);
+                    }
+                }
+                if self.page != p {
+                    self.over_off = 0;
+                }
+                self.page = p;
+            }
+            Hit::Confirm(yes) => {
+                if let Some((id, _)) = self.confirm.take().filter(|_| yes) {
+                    self.delete(&id);
+                    self.go_back();
+                }
+            }
             Hit::Chip(f) => {
                 self.set_filter(f);
                 self.page = Page::List;
+                self.detail_open = self.detail_open && !self.compact;
             }
             Hit::Row(id) => {
                 if self.sel.as_deref() == Some(&id) && !self.wide {
@@ -675,6 +710,7 @@ impl App {
                 self.select(Some(id));
             }
             Hit::Show(id) => {
+                self.back = self.page;
                 self.show(&id);
             }
             Hit::Button(b) => self.press(b),
@@ -737,7 +773,7 @@ impl App {
                     self.quit = true;
                     self.user_quit = true;
                 } else if list && self.detail_open && !self.wide {
-                    self.detail_open = false;
+                    self.go_back();
                 } else if !self.query.is_empty() {
                     self.query.clear();
                     self.keep_selection();
@@ -800,6 +836,8 @@ impl App {
         if self.page == Page::List && !self.glance {
             if inside(self.detail_rect) {
                 self.detail_off = if down { self.detail_off + n } else { self.detail_off.saturating_sub(n) };
+            } else if inside(self.list_rect) && self.compact {
+                self.list_off = if down { self.list_off + n } else { self.list_off.saturating_sub(n) };
             } else if inside(self.list_rect) {
                 self.step(if down { 1 } else { -1 });
             }

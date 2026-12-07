@@ -854,7 +854,9 @@ fn event_loop(app: &mut App, term: &mut Term, rx: &mpsc::Receiver<Msg>, listener
                     Event::Mouse(me) => match me.kind {
                         MouseEventKind::Down(MouseButton::Left) => {
                             if let Some(h) = app.hit_at(me.column, me.row) {
-                                app.confirm = None;
+                                if !matches!(h, app::Hit::Confirm(_)) {
+                                    app.confirm = None;
+                                }
                                 app.hit(h);
                             }
                         }
